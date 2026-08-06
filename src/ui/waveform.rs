@@ -278,34 +278,69 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 }
 
 /// 曲全体を圧縮表示する俯瞰波形（クリック／ドラッグでシーク）。
+///
+/// `data` は予めダウンサンプル済みの短い配列を渡すこと（毎フレーム全波形を渡さない）。
 pub struct OverviewWaveform<'a> {
-	data: Vec<analysis::WaveformPoint>,
+	data: &'a [analysis::WaveformPoint],
+	/// 元波形点数（詳細ビューの可視範囲計算用）
+	full_len: usize,
 	pos: f32,
 	bpm: f32,
 	sample_rate: u32,
 	zoom: f32,
-	/// 詳細波形の幅（ビューポート矩形の計算用）。未取得時は overview 自身の幅を使う。
-	detail_width: f32,
 	cache: &'a Cache,
+}
+
+pub const OVERVIEW_POINTS: usize = 2048;
+
+/// 俯瞰表示用にピーク保持で間引く。
+pub fn build_overview(data: &[analysis::WaveformPoint]) -> Vec<analysis::WaveformPoint> {
+	if data.len() <= OVERVIEW_POINTS {
+		return data.to_vec();
+	}
+	let mut out = Vec::with_capacity(OVERVIEW_POINTS);
+	for i in 0..OVERVIEW_POINTS {
+		let i0 = i * data.len() / OVERVIEW_POINTS;
+		let i1 = ((i + 1) * data.len() / OVERVIEW_POINTS).max(i0 + 1);
+		let mut peak = 0.0f32;
+		let mut r = 0.0f32;
+		let mut g = 0.0f32;
+		let mut b = 0.0f32;
+		let mut n = 0.0f32;
+		for p in &data[i0..i1] {
+			peak = peak.max(p.amplitude);
+			r += p.color[0];
+			g += p.color[1];
+			b += p.color[2];
+			n += 1.0;
+		}
+		if n > 0.0 {
+			out.push(analysis::WaveformPoint {
+				amplitude: peak,
+				color: [r / n, g / n, b / n],
+			});
+		}
+	}
+	out
 }
 
 impl<'a> OverviewWaveform<'a> {
 	pub fn new(
-		data: &[analysis::WaveformPoint],
+		data: &'a [analysis::WaveformPoint],
+		full_len: usize,
 		pos: f32,
 		bpm: f32,
 		sample_rate: u32,
 		zoom: f32,
-		detail_width: f32,
 		cache: &'a Cache,
 	) -> Self {
 		Self {
-			data: data.to_vec(),
+			data,
+			full_len,
 			pos,
 			bpm,
 			sample_rate,
 			zoom,
-			detail_width,
 			cache,
 		}
 	}
@@ -410,12 +445,8 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				);
 			}
 
-			// 詳細波形の可視範囲（ビューポート）
-			let detail_w = if self.detail_width > 0.0 {
-				self.detail_width
-			} else {
-				width
-			};
+			// 詳細波形の可視範囲（ビューポート）— full_len 基準
+			let full_len = self.full_len.max(1) as f32;
 			let target_beat_width = 128.0 * self.zoom;
 			let samples_per_point = 64.0;
 			let pixels_per_point = if self.bpm > 0.0 && self.sample_rate > 0 {
@@ -426,8 +457,8 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				self.zoom / 0.75
 			};
 			if pixels_per_point > 0.0 {
-				let visible_points = detail_w / pixels_per_point;
-				let visible_frac = (visible_points / count as f32).clamp(0.0, 1.0);
+				let visible_points = width / pixels_per_point;
+				let visible_frac = (visible_points / full_len).clamp(0.0, 1.0);
 				let half = visible_frac * 0.5;
 				let left = ((self.pos - half) * width).clamp(0.0, width);
 				let right = ((self.pos + half) * width).clamp(0.0, width);
