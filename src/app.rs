@@ -14,7 +14,7 @@ use crate::ui::browser::{self, BrowserView};
 use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
 use crate::ui::spectrum::Spectrum;
-use crate::ui::waveform::{Waveform, WaveformOutput};
+use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput};
 use crate::ui::wipe::WipeOverlay;
 
 const WIPE_DURATION_SECS: f32 = 0.5;
@@ -27,6 +27,7 @@ struct DeckState {
 	progress: f32,
 	spectrum_buf: VecDeque<f32>,
 	waveform_cache: Cache,
+	overview_cache: Cache,
 	zoom_level: f32,
 
 	// EQ
@@ -52,6 +53,7 @@ impl Default for DeckState {
 			progress: 0.0,
 			spectrum_buf: VecDeque::with_capacity(2048),
 			waveform_cache: Cache::default(),
+			overview_cache: Cache::default(),
 			zoom_level: 1.0,
 
 			eq_high: 0.0,
@@ -527,6 +529,29 @@ impl App {
 				WaveformOutput::Released => Message::DeckScratch(id, 1.0),
 			});
 
+			const OVERVIEW_H: f32 = 28.0;
+			let overview: Element<WaveformOutput> = Element::from(
+				Canvas::new(OverviewWaveform::new(
+					&deck.waveform,
+					pos as f32,
+					deck.bpm,
+					44100,
+					state.zoom_level,
+					0.0, // 同幅 Fill 前提で overview 自身の幅を使う
+					&state.overview_cache,
+				))
+				.width(Length::Fill)
+				.height(Length::Fixed(OVERVIEW_H)),
+			);
+			let overview: Element<Message> = overview.map(move |out| match out {
+				WaveformOutput::Seek(p) => Message::DeckSeek(id, p),
+				WaveformOutput::Scratch(v) => Message::DeckScratch(id, v),
+				WaveformOutput::Zoom(z) => Message::DeckZoom(id, z),
+				WaveformOutput::Released => Message::DeckScratch(id, 1.0),
+			});
+
+			let waveform: Element<Message> = column![waveform, overview].spacing(2).into();
+
 			let deck_content = view_deck(id, deck, state);
 
 			let deck_final: Element<Message> = if state.wipe_animating {
@@ -765,11 +790,14 @@ fn view_deck<'a>(id: usize, deck: &Deck, state: &'a DeckState) -> Element<'a, Me
 	};
 
 	let eq_col = move |label: &'static str, val: f32, ctor: fn(usize, f32) -> Message| {
+		const KNOB_SIZE: f32 = 32.0;
+
 		let knob: Element<'a, f32> = Element::from(
 			Canvas::new(Knob::new(val))
-				.width(Length::Fixed(44.0))
-				.height(Length::Fixed(44.0)),
+				.width(Length::Fixed(KNOB_SIZE))
+				.height(Length::Fixed(KNOB_SIZE)),
 		);
+
 		column![
 			text(label).size(10).color(Color::from_rgb8(160, 160, 160)),
 			knob.map(move |v| ctor(id, v)),

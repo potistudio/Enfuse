@@ -276,3 +276,188 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		vec![geometry]
 	}
 }
+
+/// 曲全体を圧縮表示する俯瞰波形（クリック／ドラッグでシーク）。
+pub struct OverviewWaveform<'a> {
+	data: Vec<analysis::WaveformPoint>,
+	pos: f32,
+	bpm: f32,
+	sample_rate: u32,
+	zoom: f32,
+	/// 詳細波形の幅（ビューポート矩形の計算用）。未取得時は overview 自身の幅を使う。
+	detail_width: f32,
+	cache: &'a Cache,
+}
+
+impl<'a> OverviewWaveform<'a> {
+	pub fn new(
+		data: &[analysis::WaveformPoint],
+		pos: f32,
+		bpm: f32,
+		sample_rate: u32,
+		zoom: f32,
+		detail_width: f32,
+		cache: &'a Cache,
+	) -> Self {
+		Self {
+			data: data.to_vec(),
+			pos,
+			bpm,
+			sample_rate,
+			zoom,
+			detail_width,
+			cache,
+		}
+	}
+
+	fn seek_at(bounds: Rectangle, cursor: mouse::Cursor) -> Option<f32> {
+		let p = cursor.position_in(bounds)?;
+		Some((p.x / bounds.width).clamp(0.0, 1.0))
+	}
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum OverviewState {
+	#[default]
+	Idle,
+	Dragging,
+}
+
+impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
+	type State = OverviewState;
+
+	fn update(
+		&self,
+		state: &mut Self::State,
+		event: &canvas::Event,
+		bounds: Rectangle,
+		cursor: mouse::Cursor,
+	) -> Option<canvas::Action<WaveformOutput>> {
+		match event {
+			canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+				*state = OverviewState::Dragging;
+				let pos = Self::seek_at(bounds, cursor)?;
+				Some(canvas::Action::publish(WaveformOutput::Seek(pos)).and_capture())
+			}
+			canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+				*state = OverviewState::Idle;
+				Some(canvas::Action::capture())
+			}
+			canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+				if matches!(*state, OverviewState::Dragging) {
+					let pos = Self::seek_at(bounds, cursor)?;
+					Some(canvas::Action::publish(WaveformOutput::Seek(pos)).and_capture())
+				} else {
+					None
+				}
+			}
+			_ => None,
+		}
+	}
+
+	fn draw(
+		&self,
+		_state: &Self::State,
+		renderer: &iced::Renderer,
+		_theme: &Theme,
+		bounds: Rectangle,
+		_cursor: mouse::Cursor,
+	) -> Vec<Geometry> {
+		self.cache.clear();
+		let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
+			frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgba(0.0, 0.0, 0.0, 0.35));
+
+			let width = bounds.width;
+			let height = bounds.height;
+			let count = self.data.len();
+			if count == 0 || width <= 0.0 {
+				return;
+			}
+
+			let cols = width.ceil() as usize;
+			let mid_y = height / 2.0;
+
+			for col in 0..cols {
+				let t0 = col as f32 / cols as f32;
+				let t1 = (col + 1) as f32 / cols as f32;
+				let i0 = ((t0 * count as f32) as usize).min(count - 1);
+				let i1 = ((t1 * count as f32) as usize).min(count).max(i0 + 1);
+
+				let mut peak = 0.0f32;
+				let mut r = 0.0f32;
+				let mut g = 0.0f32;
+				let mut b = 0.0f32;
+				let mut n = 0.0f32;
+				for p in &self.data[i0..i1] {
+					peak = peak.max(p.amplitude);
+					r += p.color[0];
+					g += p.color[1];
+					b += p.color[2];
+					n += 1.0;
+				}
+				if n <= 0.0 {
+					continue;
+				}
+				r /= n;
+				g /= n;
+				b /= n;
+
+				let amp = (peak * (height * 0.45)).max(0.5);
+				frame.fill_rectangle(
+					Point::new(col as f32, mid_y - amp),
+					Size::new(1.0, amp * 2.0),
+					Color::from_rgb(r, g, b),
+				);
+			}
+
+			// 詳細波形の可視範囲（ビューポート）
+			let detail_w = if self.detail_width > 0.0 {
+				self.detail_width
+			} else {
+				width
+			};
+			let target_beat_width = 128.0 * self.zoom;
+			let samples_per_point = 64.0;
+			let pixels_per_point = if self.bpm > 0.0 && self.sample_rate > 0 {
+				let samples_per_beat = (60.0 / self.bpm) * self.sample_rate as f32;
+				let points_per_beat = samples_per_beat / samples_per_point;
+				target_beat_width / points_per_beat
+			} else {
+				self.zoom / 0.75
+			};
+			if pixels_per_point > 0.0 {
+				let visible_points = detail_w / pixels_per_point;
+				let visible_frac = (visible_points / count as f32).clamp(0.0, 1.0);
+				let half = visible_frac * 0.5;
+				let left = ((self.pos - half) * width).clamp(0.0, width);
+				let right = ((self.pos + half) * width).clamp(0.0, width);
+				let vw = (right - left).max(2.0);
+				frame.fill_rectangle(
+					Point::new(left, 0.0),
+					Size::new(vw, height),
+					Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+				);
+				frame.fill_rectangle(
+					Point::new(left, 0.0),
+					Size::new(1.0, height),
+					Color::from_rgba(1.0, 1.0, 1.0, 0.35),
+				);
+				frame.fill_rectangle(
+					Point::new(right - 1.0, 0.0),
+					Size::new(1.0, height),
+					Color::from_rgba(1.0, 1.0, 1.0, 0.35),
+				);
+			}
+
+			// 再生位置
+			let play_x = self.pos.clamp(0.0, 1.0) * width;
+			frame.fill_rectangle(
+				Point::new(play_x - 1.0, 0.0),
+				Size::new(2.0, height),
+				Color::from_rgba(1.0, 1.0, 1.0, 0.95),
+			);
+		});
+
+		vec![geometry]
+	}
+}
