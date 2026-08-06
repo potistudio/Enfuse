@@ -9,6 +9,8 @@ use std::sync::Mutex;
 
 use crate::analysis;
 use crate::audio::{self, AudioEngine, DECK_COUNT, Deck, DeckData};
+use crate::library::{self, Library, Track};
+use crate::ui::browser::{self, BrowserView};
 use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
 use crate::ui::spectrum::Spectrum;
@@ -74,6 +76,14 @@ pub(super) struct App {
 
 	// Spectrum
 	spectrum_display: Vec<f32>,
+
+	// Library browser
+	library: Library,
+	browser_search: String,
+	browser_selected: Option<usize>,
+	/// スキャン中は走査対象ルートを保持（Subscription のキーにも使う）
+	scanning_roots: Option<Vec<PathBuf>>,
+	scan_count: usize,
 }
 
 impl Default for App {
@@ -83,6 +93,11 @@ impl Default for App {
 			crossfader: 0.0,
 			spectrum_display: Vec::new(),
 			decks: (0..DECK_COUNT).map(|_| DeckState::default()).collect(),
+			library: Library::load(),
+			browser_search: String::new(),
+			browser_selected: None,
+			scanning_roots: None,
+			scan_count: 0,
 		}
 	}
 }
@@ -119,6 +134,15 @@ pub(super) enum Message {
 
 	// MIDI (FLX4)
 	Midi(Vec<u8>),
+
+	// Library browser
+	BrowserAddFolder,
+	BrowserRescan,
+	BrowserSearch(String),
+	BrowserSelect(usize),
+	BrowserLoad(usize),
+	LibraryScanProgress(usize),
+	LibraryScanned(Result<Vec<Track>, String>),
 }
 
 impl App {
@@ -188,6 +212,10 @@ impl App {
 
 		subs.push(time_sub);
 		subs.push(crate::midi::listener(Message::Midi));
+
+		if let Some(roots) = &self.scanning_roots {
+			subs.push(library_scanner(roots.clone()));
+		}
 
 		Subscription::batch(subs)
 	}
@@ -307,8 +335,85 @@ impl App {
 				let hex = bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
 				log::info!("MIDI in: {hex}");
 			}
+			Message::BrowserAddFolder => {
+				if self.scanning_roots.is_none() {
+					if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+						self.library.add_root(folder);
+						self.library.save();
+						self.start_library_scan();
+					}
+				}
+			}
+			Message::BrowserRescan => {
+				if self.scanning_roots.is_none() && !self.library.roots.is_empty() {
+					self.start_library_scan();
+				}
+			}
+			Message::BrowserSearch(q) => {
+				self.browser_search = q;
+				self.browser_selected = None;
+			}
+			Message::BrowserSelect(index) => {
+				self.browser_selected = Some(index);
+			}
+			Message::BrowserLoad(deck_id) => {
+				if deck_id >= DECK_COUNT || self.decks[deck_id].loading.is_some() {
+					return Task::none();
+				}
+				let filtered = self.filtered_tracks();
+				if let Some(idx) = self.browser_selected {
+					if let Some(track) = filtered.get(idx) {
+						self.decks[deck_id].loading = Some(track.path.clone());
+						self.decks[deck_id].progress = 0.0;
+					}
+				}
+			}
+			Message::LibraryScanProgress(count) => {
+				self.scan_count = count;
+			}
+			Message::LibraryScanned(result) => {
+				self.scanning_roots = None;
+				match result {
+					Ok(tracks) => {
+						self.library.tracks = tracks;
+						self.library.save();
+						self.browser_selected = None;
+						self.scan_count = self.library.tracks.len();
+					}
+					Err(e) => {
+						log::error!("Library scan failed: {e}");
+					}
+				}
+			}
 		}
 		Task::none()
+	}
+
+	fn start_library_scan(&mut self) {
+		self.scan_count = 0;
+		self.scanning_roots = Some(self.library.roots.clone());
+	}
+
+	fn filtered_tracks(&self) -> Vec<&Track> {
+		let q = self.browser_search.trim().to_lowercase();
+		self.library
+			.tracks
+			.iter()
+			.filter(|t| {
+				if q.is_empty() {
+					return true;
+				}
+				let file = t
+					.path
+					.file_name()
+					.and_then(|n| n.to_str())
+					.unwrap_or("")
+					.to_lowercase();
+				t.title.to_lowercase().contains(&q)
+					|| t.artist.to_lowercase().contains(&q)
+					|| file.contains(&q)
+			})
+			.collect()
 	}
 
 	fn start_wipe(&mut self, id: usize) {
@@ -519,9 +624,19 @@ impl App {
 		// --- Layout ---
 		let controls_row = row![deck_a_final, mixer_view, deck_b_final].padding(20).spacing(20);
 
-		column![waveform_a, waveform_b, controls_row, spectrum]
+		let main_ui = column![waveform_a, waveform_b, controls_row, spectrum]
 			.spacing(10)
-			.into()
+			.height(Length::Fill);
+
+		let browser = browser::view(BrowserView {
+			tracks: &self.library.tracks,
+			search: &self.browser_search,
+			selected: self.browser_selected,
+			scanning: self.scanning_roots.is_some(),
+			scan_count: self.scan_count,
+		});
+
+		column![main_ui, browser].height(Length::Fill).into()
 	}
 }
 
@@ -569,6 +684,51 @@ fn track_loader_stream((deck_id, path): &(usize, PathBuf)) -> impl iced::futures
 enum InternalState {
 	Progress(f32),
 	Finished(Result<DeckData, String>),
+}
+
+// --- Library Scanner Subscription ---
+
+fn library_scanner(roots: Vec<PathBuf>) -> Subscription<Message> {
+	Subscription::run_with(roots, library_scanner_stream)
+}
+
+fn library_scanner_stream(roots: &Vec<PathBuf>) -> impl iced::futures::Stream<Item = Message> + use<> {
+	let roots = roots.clone();
+
+	iced::stream::channel(
+		100,
+		move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+			let (tx_internal, mut rx_internal) = tokio::sync::mpsc::unbounded_channel();
+
+			tokio::task::spawn_blocking(move || {
+				let res = library::scan_roots(&roots, |count| {
+					let _ = tx_internal.send(ScanInternal::Progress(count));
+				});
+				let _ = tx_internal.send(ScanInternal::Finished(res));
+			});
+
+			loop {
+				if let Some(msg) = rx_internal.recv().await {
+					match msg {
+						ScanInternal::Progress(count) => {
+							let _ = output.send(Message::LibraryScanProgress(count)).await;
+						}
+						ScanInternal::Finished(res) => {
+							let _ = output.send(Message::LibraryScanned(res)).await;
+							break;
+						}
+					}
+				} else {
+					break;
+				}
+			}
+		},
+	)
+}
+
+enum ScanInternal {
+	Progress(usize),
+	Finished(Result<Vec<Track>, String>),
 }
 
 // --- Deck View ---

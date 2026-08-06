@@ -2,6 +2,7 @@ mod analysis;
 mod app;
 mod audio;
 mod beatnet;
+mod library;
 mod midi;
 mod ui;
 
