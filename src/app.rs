@@ -96,6 +96,7 @@ pub(super) struct App {
 	scan_count: usize,
 
 	last_tick: Option<std::time::Instant>,
+	spectrum_tick: u32,
 }
 
 impl Default for App {
@@ -115,6 +116,7 @@ impl Default for App {
 			scanning_roots: None,
 			scan_count: 0,
 			last_tick: None,
+			spectrum_tick: 0,
 		}
 	}
 }
@@ -225,13 +227,10 @@ impl App {
 		let wipe_active = self.decks.iter().any(|state| state.wipe_animating);
 		let bpm_anim_active = self.decks.iter().any(|state| state.bpm_anim < 1.0);
 
-		// Playhead canvases self-animate via request_redraw (no full view rebuild).
-		// Only rebuild the widget tree for spectrum / wipe / BPM text animations.
-		let time_sub = if wipe_active || bpm_anim_active {
+		// VSync ticks while anything animated is moving. Playhead canvases also
+		// self-request redraw; frames keep the present paced to the display.
+		let time_sub = if is_playing || wipe_active || bpm_anim_active {
 			iced::window::frames().map(Message::Tick)
-		} else if is_playing {
-			iced::time::every(std::time::Duration::from_millis(50))
-				.map(|_| Message::Tick(std::time::Instant::now()))
 		} else {
 			Subscription::none()
 		};
@@ -256,7 +255,11 @@ impl App {
 				};
 				self.last_tick = Some(now);
 				self.tick_wipe(dt);
-				self.tick_spectrum();
+				// Spectrum FFT is heavier than playhead draw — ~20Hz is enough.
+				self.spectrum_tick = self.spectrum_tick.wrapping_add(1);
+				if self.spectrum_tick % 6 == 0 {
+					self.tick_spectrum();
+				}
 				self.tick_bpm_anim(dt);
 				for deck in &self.audio_engine.decks {
 					deck.lock().unwrap().tick_metronome();
@@ -591,7 +594,9 @@ impl App {
 				let deck = d.lock().unwrap();
 				let duration_frames = deck.duration.as_secs_f64() * deck.sample_rate as f64;
 				DeckSnap {
-					cursor: deck.control_cursor.clone(),
+					anchor: deck.visual_anchor.clone(),
+					anchor_ns: deck.visual_anchor_ns.clone(),
+					speed: deck.control_speed.clone(),
 					duration_frames,
 					sample_rate: deck.sample_rate,
 					bpm: deck.bpm,
@@ -611,7 +616,9 @@ impl App {
 				Canvas::new(Waveform::new(
 					state.waveform_image.as_ref(),
 					state.waveform_len,
-					snap.cursor.clone(),
+					snap.anchor.clone(),
+					snap.anchor_ns.clone(),
+					snap.speed.clone(),
 					snap.duration_frames,
 					snap.bpm,
 					snap.beat_offset,
@@ -634,7 +641,9 @@ impl App {
 				Canvas::new(OverviewWaveform::new(
 					&state.overview_waveform,
 					state.waveform_len,
-					snap.cursor.clone(),
+					snap.anchor.clone(),
+					snap.anchor_ns.clone(),
+					snap.speed.clone(),
 					snap.duration_frames,
 					snap.bpm,
 					snap.sample_rate,
@@ -673,8 +682,11 @@ impl App {
 
 			let disc: Element<Message> = Element::from(
 				Canvas::new(RotatingDisc::new(
-					snap.cursor.clone(),
+					snap.anchor.clone(),
+					snap.anchor_ns.clone(),
+					snap.speed.clone(),
 					snap.duration_frames,
+					snap.sample_rate,
 					state.bpm_display_prev,
 					state.bpm_display,
 					state.bpm_anim,
@@ -863,7 +875,9 @@ enum ScanInternal {
 // --- Deck View ---
 
 struct DeckSnap {
-	cursor: std::sync::Arc<std::sync::atomic::AtomicU64>,
+	anchor: std::sync::Arc<std::sync::atomic::AtomicU64>,
+	anchor_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
+	speed: std::sync::Arc<std::sync::atomic::AtomicU32>,
 	duration_frames: f64,
 	sample_rate: u32,
 	bpm: f32,

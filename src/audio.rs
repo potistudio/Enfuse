@@ -7,8 +7,8 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type RingBuffer = HeapRb<f32>;
 type RbProducer = <RingBuffer as Split>::Prod;
@@ -172,6 +172,9 @@ pub struct Deck {
 
 	// Scratch Control
 	pub control_cursor: Arc<AtomicU64>,
+	/// Playhead anchor at the start of the last audio callback (for smooth UI).
+	pub visual_anchor: Arc<AtomicU64>,
+	pub visual_anchor_ns: Arc<AtomicU64>,
 	pub control_speed: Arc<AtomicU32>,
 
 	// EQ Control (-1.0 - 1.0, 0.0 is flat)
@@ -202,6 +205,8 @@ impl Deck {
 			user_speed: 1.0,
 			monitor_consumer: Arc::new(Mutex::new(None)),
 			control_cursor: Arc::new(AtomicU64::new(0)),
+			visual_anchor: Arc::new(AtomicU64::new(0)),
+			visual_anchor_ns: Arc::new(AtomicU64::new(0)),
 			control_speed: Arc::new(AtomicU32::new(f32_to_u32(1.0))),
 			low: Arc::new(AtomicU32::new(f32_to_u32(0.0))),
 			mid: Arc::new(AtomicU32::new(f32_to_u32(0.0))),
@@ -222,7 +227,7 @@ impl Deck {
 		self.beat_offset = data.beat_offset;
 
 		// Reset Cursor
-		self.control_cursor.store(0, Ordering::Relaxed);
+		self.store_cursor(0.0);
 
 		self.stop(); // Stop any previous playback
 	}
@@ -237,6 +242,8 @@ impl Deck {
 				let scratch_source = ScratchSource::new(
 					self.samples.clone(),
 					self.control_cursor.clone(),
+					self.visual_anchor.clone(),
+					self.visual_anchor_ns.clone(),
 					self.control_speed.clone(),
 					self.channels,
 					self.sample_rate,
@@ -264,10 +271,21 @@ impl Deck {
 		}
 
 		self.control_speed.store(f32_to_u32(self.user_speed), Ordering::Relaxed);
+		self.reanchor_visual();
 		self.is_playing = true;
 	}
 
 	pub fn pause(&mut self) {
+		if self.is_playing {
+			let visual = visual_playhead_frames(
+				&self.visual_anchor,
+				&self.visual_anchor_ns,
+				&self.control_speed,
+				self.sample_rate,
+				true,
+			);
+			self.store_cursor(visual);
+		}
 		if let Some(player) = &self.player {
 			player.pause();
 		}
@@ -280,7 +298,7 @@ impl Deck {
 		}
 		self.player = None;
 		self.is_playing = false;
-		self.control_cursor.store(0, Ordering::Relaxed);
+		self.store_cursor(0.0);
 	}
 
 	pub fn set_volume(&mut self, volume: f32) {
@@ -306,7 +324,18 @@ impl Deck {
 	pub fn seek_to(&mut self, pos: Duration) {
 		let pos = if pos > self.duration { self.duration } else { pos };
 		let sample_pos = (pos.as_secs_f64() * self.sample_rate as f64).round();
-		self.control_cursor.store(f64_to_u64(sample_pos), Ordering::Relaxed);
+		self.store_cursor(sample_pos);
+	}
+
+	fn store_cursor(&self, frame: f64) {
+		self.control_cursor.store(f64_to_u64(frame), Ordering::Relaxed);
+		self.reanchor_visual();
+	}
+
+	fn reanchor_visual(&self) {
+		let frame = self.control_cursor.load(Ordering::Relaxed);
+		self.visual_anchor.store(frame, Ordering::Relaxed);
+		self.visual_anchor_ns.store(mono_ns(), Ordering::Relaxed);
 	}
 
 	pub fn get_position(&self) -> Duration {
@@ -430,6 +459,33 @@ fn f64_to_u64(val: f64) -> u64 {
 }
 fn u64_to_f64(val: u64) -> f64 {
 	f64::from_bits(val)
+}
+
+fn mono_ns() -> u64 {
+	static START: OnceLock<Instant> = OnceLock::new();
+	START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Playhead for drawing. Audio only advances the sample cursor inside the device
+/// callback (often a large buffer), so UI must extrapolate from the callback start.
+pub fn visual_playhead_frames(
+	anchor: &AtomicU64,
+	anchor_ns: &AtomicU64,
+	speed: &AtomicU32,
+	sample_rate: u32,
+	is_playing: bool,
+) -> f64 {
+	let pos = u64_to_f64(anchor.load(Ordering::Relaxed));
+	if !is_playing || sample_rate == 0 {
+		return pos;
+	}
+	let t0 = anchor_ns.load(Ordering::Relaxed);
+	if t0 == 0 {
+		return pos;
+	}
+	let dt = (mono_ns().saturating_sub(t0) as f64 * 1e-9).min(0.25);
+	let speed = u32_to_f32(speed.load(Ordering::Relaxed)) as f64;
+	pos + speed * sample_rate as f64 * dt
 }
 
 // --- Biquad Implementation ---
@@ -674,17 +730,23 @@ where
 pub struct ScratchSource {
 	samples: Arc<Vec<f32>>,
 	cursor: Arc<AtomicU64>, // f64 index
-	speed: Arc<AtomicU32>,  // f32 speed
+	visual_anchor: Arc<AtomicU64>,
+	visual_anchor_ns: Arc<AtomicU64>,
+	speed: Arc<AtomicU32>, // f32 speed
 	channels: u16,
 	sample_rate: u32,
 	// Internal iteration state
 	channel_cursor: usize,
+	/// Detects a new device callback (gap between next() bursts).
+	last_next_ns: u64,
 }
 
 impl ScratchSource {
 	pub fn new(
 		samples: Arc<Vec<f32>>,
 		cursor: Arc<AtomicU64>,
+		visual_anchor: Arc<AtomicU64>,
+		visual_anchor_ns: Arc<AtomicU64>,
 		speed: Arc<AtomicU32>,
 		channels: u16,
 		sample_rate: u32,
@@ -692,10 +754,13 @@ impl ScratchSource {
 		Self {
 			samples,
 			cursor,
+			visual_anchor,
+			visual_anchor_ns,
 			speed,
 			channels,
 			sample_rate,
 			channel_cursor: 0,
+			last_next_ns: 0,
 		}
 	}
 }
@@ -704,6 +769,15 @@ impl Iterator for ScratchSource {
 	type Item = f32;
 
 	fn next(&mut self) -> Option<Self::Item> {
+		let now = mono_ns();
+		// New audio callback if next() hasn't been called for ~2ms.
+		if self.last_next_ns == 0 || now.saturating_sub(self.last_next_ns) > 2_000_000 {
+			let pos = self.cursor.load(Ordering::Relaxed);
+			self.visual_anchor.store(pos, Ordering::Relaxed);
+			self.visual_anchor_ns.store(now, Ordering::Relaxed);
+		}
+		self.last_next_ns = now;
+
 		let pos_bits = self.cursor.load(Ordering::Relaxed);
 		let pos = u64_to_f64(pos_bits);
 		let max_frame = (self.samples.len() / self.channels as usize) as f64 - 1.0;

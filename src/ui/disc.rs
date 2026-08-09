@@ -1,16 +1,20 @@
+use crate::audio::visual_playhead_frames;
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry, Path};
 use iced::{Color, Point, Rectangle, Theme};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 /// 回転ディスクの描画色
 const DISC_COLOR: Color = Color::from_rgba(0.918, 0.918, 0.918, 1.0);
 const LABEL_COLOR: Color = Color::from_rgba(0.3, 0.3, 0.3, 1.0);
 
 pub struct RotatingDisc<'a> {
-	cursor: Arc<AtomicU64>,
+	anchor: Arc<AtomicU64>,
+	anchor_ns: Arc<AtomicU64>,
+	speed: Arc<AtomicU32>,
 	duration_frames: f64,
+	sample_rate: u32,
 	bpm_prev: f32,
 	bpm: f32,
 	bpm_anim: f32,
@@ -20,8 +24,11 @@ pub struct RotatingDisc<'a> {
 
 impl<'a> RotatingDisc<'a> {
 	pub fn new(
-		cursor: Arc<AtomicU64>,
+		anchor: Arc<AtomicU64>,
+		anchor_ns: Arc<AtomicU64>,
+		speed: Arc<AtomicU32>,
 		duration_frames: f64,
+		sample_rate: u32,
 		bpm_prev: f32,
 		bpm: f32,
 		bpm_anim: f32,
@@ -29,8 +36,11 @@ impl<'a> RotatingDisc<'a> {
 		cache: &'a Cache,
 	) -> Self {
 		Self {
-			cursor,
+			anchor,
+			anchor_ns,
+			speed,
 			duration_frames,
+			sample_rate,
 			bpm_prev,
 			bpm,
 			bpm_anim,
@@ -43,7 +53,13 @@ impl<'a> RotatingDisc<'a> {
 		if self.duration_frames <= 0.0 {
 			return 0.0;
 		}
-		let pos = f64::from_bits(self.cursor.load(Ordering::Relaxed)) / self.duration_frames;
+		let pos = visual_playhead_frames(
+			&self.anchor,
+			&self.anchor_ns,
+			&self.speed,
+			self.sample_rate,
+			self.is_playing,
+		) / self.duration_frames;
 		(pos.clamp(0.0, 1.0) as f32) * std::f32::consts::PI * 20.0
 	}
 }
