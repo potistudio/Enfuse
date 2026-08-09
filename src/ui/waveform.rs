@@ -245,18 +245,72 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let current_index = self.pos() * count;
 			let center_x = width / 2.0;
 			let samples_per_point = analysis::WAVEFORM_STRIDE as f64;
+			let mid_y = height / 2.0;
 
-			// Strip is baked on load and passed in — zoom only changes blit size.
-			if let Some(handle) = self.strip {
-				let track_px = (count * ppp) as f32;
-				let x = center_x - (current_index * ppp) as f32;
-				let img = iced::advanced::image::Image::new(handle.clone())
-					.filter_method(iced::advanced::image::FilterMethod::Nearest)
-					.snap(false);
-				frame.draw_image(
-					Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
-					img,
-				);
+			if ppp >= 1.0 {
+				// Zoomed in: 1px/point strip, Nearest only upscales — scrolls smoothly.
+				if let Some(handle) = self.strip {
+					let track_px = (count * ppp) as f32;
+					let x = center_x - (current_index * ppp) as f32;
+					let img = iced::advanced::image::Image::new(handle.clone())
+						.filter_method(iced::advanced::image::FilterMethod::Nearest)
+						.snap(false);
+					frame.draw_image(
+						Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
+						img,
+					);
+				}
+			} else {
+				// Zoomed out: Nearest-downsampling a strip remaps columns to sparse
+				// texels as the playhead moves, so bars shimmer. Peak-aggregate instead.
+				let data_step = 1.0 / ppp;
+				let cols = width.ceil() as usize;
+				let y_scale = (mid_y - 1.0).max(1.0);
+				for col in 0..cols {
+					let x = col as f32;
+					let index_f = current_index + (x as f64 - center_x as f64) / ppp;
+					if index_f < 0.0 {
+						continue;
+					}
+					let i0 = index_f as usize;
+					if i0 >= self.data.len() {
+						continue;
+					}
+					let i1 = ((index_f + data_step).ceil() as usize)
+						.min(self.data.len())
+						.max(i0 + 1);
+
+					let mut lo = f32::INFINITY;
+					let mut hi = f32::NEG_INFINITY;
+					let mut r = 0.0f32;
+					let mut g = 0.0f32;
+					let mut b = 0.0f32;
+					let mut n = 0.0f32;
+					for p in &self.data[i0..i1] {
+						lo = lo.min(p.min);
+						hi = hi.max(p.max);
+						r += p.color[0];
+						g += p.color[1];
+						b += p.color[2];
+						n += 1.0;
+					}
+					if n <= 0.0 {
+						continue;
+					}
+					r /= n;
+					g /= n;
+					b /= n;
+
+					let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+					let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+					let top = y_top.min(y_bot);
+					let h = (y_bot - y_top).abs().max(1.0);
+					frame.fill_rectangle(
+						Point::new(x, top),
+						Size::new(1.0, h),
+						Color::from_rgb(r, g, b),
+					);
+				}
 			}
 
 			frame.fill_rectangle(
