@@ -8,13 +8,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::analysis;
-use crate::audio::{self, AudioEngine, DECK_COUNT, Deck, DeckData};
+use crate::audio::{self, AudioEngine, DECK_COUNT, DeckData};
 use crate::library::{self, Library, Track};
 use crate::ui::browser::{self, BrowserView};
 use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
 use crate::ui::spectrum::Spectrum;
-use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput, build_overview, rasterize_waveform};
+use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput, build_overview};
 use crate::ui::wipe::WipeOverlay;
 
 const WIPE_DURATION_SECS: f32 = 0.5;
@@ -26,10 +26,9 @@ struct DeckState {
 	progress: f32,
 	spectrum_buf: VecDeque<f32>,
 	overview_cache: Cache,
-	/// Full waveform length (detail image scroll mapping).
+	/// Full waveform points (viewport is baked each frame from this).
+	waveform: Vec<analysis::WaveformPoint>,
 	waveform_len: usize,
-	/// Pre-rasterized detail waveform (one GPU upload on load).
-	waveform_image: Option<iced::widget::image::Handle>,
 	overview_waveform: Vec<analysis::WaveformPoint>,
 	zoom_level: f32,
 
@@ -56,8 +55,8 @@ impl Default for DeckState {
 			progress: 0.0,
 			spectrum_buf: VecDeque::with_capacity(2048),
 			overview_cache: Cache::default(),
+			waveform: Vec::new(),
 			waveform_len: 0,
-			waveform_image: None,
 			overview_waveform: Vec::new(),
 			zoom_level: 1.0,
 
@@ -315,7 +314,7 @@ impl App {
 				self.decks[id].loading = None;
 				match result {
 					Ok(data) => {
-						self.decks[id].waveform_image = rasterize_waveform(&data.waveform);
+						self.decks[id].waveform = data.waveform.clone();
 						self.decks[id].overview_waveform = build_overview(&data.waveform);
 						self.decks[id].waveform_len = data.waveform.len();
 						self.decks[id].overview_cache.clear();
@@ -324,7 +323,7 @@ impl App {
 						deck.play();
 					}
 					Err(e) => {
-						self.decks[id].waveform_image = None;
+						self.decks[id].waveform.clear();
 						self.decks[id].overview_waveform.clear();
 						self.decks[id].waveform_len = 0;
 						self.decks[id].overview_cache.clear();
@@ -587,28 +586,38 @@ impl App {
 	}
 
 	pub(super) fn view(&self) -> Element<'_, Message> {
-		let deck_guards: Vec<_> = self.audio_engine.decks.iter().map(|d| d.lock().unwrap()).collect();
+		// Snapshot deck playback params quickly so we don't hold audio locks during layout.
+		let snaps: Vec<DeckSnap> = self
+			.audio_engine
+			.decks
+			.iter()
+			.map(|d| {
+				let deck = d.lock().unwrap();
+				DeckSnap {
+					pos: deck.get_position_ratio(),
+					bpm: deck.bpm,
+					beat_offset: deck.beat_offset,
+					is_playing: deck.is_playing,
+					user_speed: deck.user_speed,
+					metronome_enabled: deck.metronome_enabled,
+				}
+			})
+			.collect();
 
 		let build_deck = |id: usize| -> (Element<'_, Message>, Element<'_, Message>, Element<'_, Message>) {
-			let deck = &deck_guards[id];
+			let snap = &snaps[id];
 			let state = &self.decks[id];
-
-			let pos = if deck.duration.as_secs_f64() > 0.0 {
-				deck.get_position().as_secs_f64() / deck.duration.as_secs_f64()
-			} else {
-				0.0
-			};
+			let pos = snap.pos;
 
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
-					state.waveform_len,
-					state.waveform_image.as_ref(),
-					pos as f32,
-					deck.bpm,
-					deck.beat_offset,
+					&state.waveform,
+					pos,
+					snap.bpm,
+					snap.beat_offset,
 					44100,
 					state.zoom_level,
-					deck.is_playing,
+					snap.is_playing,
 				))
 				.width(Length::Fill)
 				.height(Length::Fixed(100.0)),
@@ -626,7 +635,7 @@ impl App {
 					&state.overview_waveform,
 					state.waveform_len,
 					pos as f32,
-					deck.bpm,
+					snap.bpm,
 					44100,
 					state.zoom_level,
 					&state.overview_cache,
@@ -643,7 +652,7 @@ impl App {
 
 			let waveform: Element<Message> = column![waveform, overview].spacing(2).into();
 
-			let deck_content = view_deck(id, deck, state);
+			let deck_content = view_deck(id, snap, state);
 
 			let deck_final: Element<Message> = if state.wipe_animating {
 				let wipe: Element<()> = Element::from(
@@ -667,7 +676,7 @@ impl App {
 					state.bpm_display_prev,
 					state.bpm_display,
 					state.bpm_anim,
-					deck.is_playing,
+					snap.is_playing,
 					&state.disc_cache,
 				))
 				.width(Length::Fixed(160.0))
@@ -862,10 +871,19 @@ enum ScanInternal {
 
 // --- Deck View ---
 
-fn view_deck<'a>(id: usize, deck: &Deck, state: &'a DeckState) -> Element<'a, Message> {
+struct DeckSnap {
+	pos: f64,
+	bpm: f32,
+	beat_offset: f32,
+	is_playing: bool,
+	user_speed: f32,
+	metronome_enabled: bool,
+}
+
+fn view_deck<'a>(id: usize, snap: &DeckSnap, state: &'a DeckState) -> Element<'a, Message> {
 	let title = if id == 0 { "DECK A" } else { "DECK B" };
 
-	let play_pause_btn = if deck.is_playing {
+	let play_pause_btn = if snap.is_playing {
 		button("PAUSE")
 			.on_press(Message::DeckPause(id))
 			.style(deck_button_style)
@@ -873,7 +891,7 @@ fn view_deck<'a>(id: usize, deck: &Deck, state: &'a DeckState) -> Element<'a, Me
 		button("PLAY").on_press(Message::DeckPlay(id)).style(deck_button_style)
 	};
 
-	let speed_slider = slider::<f32, Message, Theme>(0.5..=1.5, deck.user_speed, move |v| Message::DeckSpeed(id, v))
+	let speed_slider = slider::<f32, Message, Theme>(0.5..=1.5, snap.user_speed, move |v| Message::DeckSpeed(id, v))
 		.step(0.01)
 		.style(slider_style);
 
@@ -919,14 +937,14 @@ fn view_deck<'a>(id: usize, deck: &Deck, state: &'a DeckState) -> Element<'a, Me
 
 	let status_text = if state.loading.is_some() {
 		"Loading..."
-	} else if deck.is_playing {
+	} else if snap.is_playing {
 		"Playing"
 	} else {
 		"Stopped"
 	};
 
-	let bpm_text = if deck.bpm > 0.0 {
-		format!("{:.1} BPM", deck.bpm * deck.user_speed)
+	let bpm_text = if snap.bpm > 0.0 {
+		format!("{:.1} BPM", snap.bpm * snap.user_speed)
 	} else {
 		"--- BPM".to_string()
 	};
@@ -943,7 +961,7 @@ fn view_deck<'a>(id: usize, deck: &Deck, state: &'a DeckState) -> Element<'a, Me
 			load_content,
 			row![
 				play_pause_btn,
-				button(if deck.metronome_enabled {
+				button(if snap.metronome_enabled {
 					"METRO ON"
 				} else {
 					"METRO OFF"
@@ -956,7 +974,7 @@ fn view_deck<'a>(id: usize, deck: &Deck, state: &'a DeckState) -> Element<'a, Me
 			]
 			.spacing(8),
 			eq_row,
-			text(format!("Speed: {:.2}x", deck.user_speed))
+			text(format!("Speed: {:.2}x", snap.user_speed))
 				.size(11)
 				.color(Color::from_rgb8(140, 140, 140)),
 			speed_slider

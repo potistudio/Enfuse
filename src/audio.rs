@@ -318,6 +318,19 @@ impl Deck {
 		Duration::from_secs_f64(secs)
 	}
 
+	/// Sample-accurate playhead in 0..1 (avoids Duration round-trip).
+	pub fn get_position_ratio(&self) -> f64 {
+		if self.sample_rate == 0 {
+			return 0.0;
+		}
+		let total_frames = self.duration.as_secs_f64() * self.sample_rate as f64;
+		if total_frames <= 0.0 {
+			return 0.0;
+		}
+		let pos_frame = u64_to_f64(self.control_cursor.load(Ordering::Relaxed));
+		(pos_frame / total_frames).clamp(0.0, 1.0)
+	}
+
 	pub fn set_low(&self, v: f32) {
 		self.low.store(f32_to_u32(v), Ordering::Relaxed);
 	}
