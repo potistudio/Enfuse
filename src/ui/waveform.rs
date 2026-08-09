@@ -1,7 +1,7 @@
 use crate::analysis;
 use crate::audio::{self, display_playhead_frames};
 use iced::mouse;
-use iced::widget::canvas::{self, Cache, Geometry};
+use iced::widget::canvas::{self, Cache, Geometry, Path};
 use iced::{Color, Point, Rectangle, Size, Theme};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -215,9 +215,13 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					);
 				}
 			} else {
-				// Zoomed out: peak-aggregate per screen column; window centered on pixel time.
+				// Zoomed out: aggregate columns, then fill as short path ribbons
+				// (far fewer GPU submissions than 1 rect/column — avoids frame spikes).
 				let data_step = 1.0 / ppp;
 				let cols = width.ceil().max(1.0) as u32;
+				let mut tops = Vec::with_capacity(cols as usize);
+				let mut bots = Vec::with_capacity(cols as usize);
+				let mut colors = Vec::with_capacity(cols as usize);
 				for col in 0..cols {
 					let index_center = current_index + (col as f64 + 0.5 - center_x as f64) / ppp;
 					let i0 = (index_center - data_step * 0.5).floor().max(0.0) as usize;
@@ -227,6 +231,9 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 						.max(i0 as f64 + 1.0) as usize;
 					let i1 = i1.min(self.data.len());
 					if i0 >= i1 {
+						tops.push(mid_y);
+						bots.push(mid_y);
+						colors.push([0.3f32, 0.3, 0.3]);
 						continue;
 					}
 
@@ -246,13 +253,49 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 					let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
 					let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
-					let top = y_top.min(y_bot);
-					let h = (y_bot - y_top).abs().max(1.0);
-					frame.fill_rectangle(
-						Point::new(col as f32, top),
-						Size::new(1.0, h),
-						Color::from_rgb(best_color[0], best_color[1], best_color[2]),
+					tops.push(y_top.min(y_bot));
+					bots.push(y_top.max(y_bot).max(y_top.min(y_bot) + 1.0));
+					colors.push(best_color);
+				}
+
+				const CHUNK: usize = 8;
+				let mut c0 = 0usize;
+				while c0 < cols as usize {
+					let mut c1 = (c0 + 1).min(cols as usize);
+					while c1 < cols as usize && c1 - c0 < CHUNK {
+						let a = colors[c1 - 1];
+						let b = colors[c1];
+						let d = (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+						if d > 0.35 {
+							break;
+						}
+						c1 += 1;
+					}
+					let mut cr = 0.0f32;
+					let mut cg = 0.0f32;
+					let mut cb = 0.0f32;
+					let n = (c1 - c0) as f32;
+					for c in &colors[c0..c1] {
+						cr += c[0];
+						cg += c[1];
+						cb += c[2];
+					}
+					let path = Path::new(|b| {
+						b.move_to(Point::new(c0 as f32, tops[c0]));
+						for i in c0..c1 {
+							b.line_to(Point::new(i as f32 + 1.0, tops[i]));
+						}
+						for i in (c0..c1).rev() {
+							b.line_to(Point::new(i as f32 + 1.0, bots[i]));
+						}
+						b.line_to(Point::new(c0 as f32, bots[c0]));
+						b.close();
+					});
+					frame.fill(
+						&path,
+						Color::from_rgb(cr / n, cg / n, cb / n),
 					);
+					c0 = c1;
 				}
 			}
 

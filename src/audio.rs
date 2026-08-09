@@ -12,7 +12,9 @@ pub const DECK_COUNT: usize = 2;
 
 pub struct AudioEngine {
 	//...
-	_stream: MixerDeviceSink,
+	_stream: Option<MixerDeviceSink>,
+	/// Keeps an offline mixer alive when `_stream` is None (dummy scroll).
+	_mixer_source: Option<mixer::MixerSource>,
 	mixer: mixer::Mixer,
 	pub decks: Vec<Arc<Mutex<Deck>>>,
 }
@@ -25,12 +27,31 @@ impl Default for AudioEngine {
 
 impl AudioEngine {
 	pub fn new() -> Self {
-		let _stream = DeviceSinkBuilder::open_default_sink().unwrap();
-		let mixer = _stream.mixer().clone();
+		if dummy_scroll_enabled() {
+			// No cpal device — removes audio-thread / buffer-callback interference
+			// from the UI frame loop while isolating scroll hitch.
+			let channels = ChannelCount::new(2).expect("stereo");
+			let sample_rate = SampleRate::new(44_100).expect("44100");
+			let (mixer, mixer_source) = mixer::mixer(channels, sample_rate);
+			let decks = (0..DECK_COUNT)
+				.map(|_| Arc::new(Mutex::new(Deck::new(mixer.clone()))))
+				.collect();
+			set_output_latency_secs(0.0);
+			eprintln!("[enfuse] ENFUSE_DUMMY_SCROLL: no audio device (UI-only)");
+			return Self {
+				_stream: None,
+				_mixer_source: Some(mixer_source),
+				mixer,
+				decks,
+			};
+		}
+
+		let stream = DeviceSinkBuilder::open_default_sink().unwrap();
+		let mixer = stream.mixer().clone();
 
 		// Visual playhead tracks sample *generation*; audible output lags by the
 		// device buffer. Subtract that so zoomed waveform/grid match what you hear.
-		let cfg = _stream.config();
+		let cfg = stream.config();
 		let sr = cfg.sample_rate().get() as f64;
 		let latency_secs = match cfg.buffer_size() {
 			cpal::BufferSize::Fixed(frames) if sr > 0.0 => *frames as f64 / sr,
@@ -42,7 +63,12 @@ impl AudioEngine {
 			.map(|_| Arc::new(Mutex::new(Deck::new(mixer.clone()))))
 			.collect();
 
-		Self { _stream, mixer, decks }
+		Self {
+			_stream: Some(stream),
+			_mixer_source: None,
+			mixer,
+			decks,
+		}
 	}
 }
 

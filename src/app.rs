@@ -271,27 +271,30 @@ impl App {
 				let dt = raw_dt.clamp(0.0, 0.1);
 				self.last_tick = Some(now);
 				if audio::dummy_scroll_enabled() {
-					let dt_ms = raw_dt * 1000.0;
-					self.frame_dt_sum += dt_ms.min(200.0);
-					self.frame_dt_n += 1;
-					self.frame_dt_max = self.frame_dt_max.max(dt_ms);
-					if dt_ms > 28.0 {
-						eprintln!("[enfuse] FRAME SPIKE {dt_ms:.1}ms");
-					}
-					let should_log = self
-						.frame_log_at
-						.map(|t| now.duration_since(t).as_secs_f32() >= 1.0)
-						.unwrap_or(true);
-					if should_log && self.frame_dt_n > 0 {
-						let avg = self.frame_dt_sum / self.frame_dt_n as f32;
-						eprintln!(
-							"[enfuse] frame dt: avg={avg:.2}ms max={:.2}ms n={}",
-							self.frame_dt_max, self.frame_dt_n
-						);
-						self.frame_dt_sum = 0.0;
-						self.frame_dt_n = 0;
-						self.frame_dt_max = 0.0;
-						self.frame_log_at = Some(now);
+					let log = std::env::var_os("ENFUSE_FRAME_LOG").is_some();
+					if log {
+						let dt_ms = raw_dt * 1000.0;
+						self.frame_dt_sum += dt_ms.min(200.0);
+						self.frame_dt_n += 1;
+						self.frame_dt_max = self.frame_dt_max.max(dt_ms);
+						if dt_ms > 28.0 {
+							eprintln!("[enfuse] FRAME SPIKE {dt_ms:.1}ms");
+						}
+						let should_log = self
+							.frame_log_at
+							.map(|t| now.duration_since(t).as_secs_f32() >= 1.0)
+							.unwrap_or(true);
+						if should_log && self.frame_dt_n > 0 {
+							let avg = self.frame_dt_sum / self.frame_dt_n as f32;
+							eprintln!(
+								"[enfuse] frame dt: avg={avg:.2}ms max={:.2}ms n={}",
+								self.frame_dt_max, self.frame_dt_n
+							);
+							self.frame_dt_sum = 0.0;
+							self.frame_dt_n = 0;
+							self.frame_dt_max = 0.0;
+							self.frame_log_at = Some(now);
+						}
 					}
 					for deck in &self.audio_engine.decks {
 						deck.lock().unwrap().tick_display_playhead(dt);
