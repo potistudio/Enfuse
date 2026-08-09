@@ -3,13 +3,13 @@ use crate::audio::visual_playhead_frames;
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry};
 use iced::{Color, Point, Rectangle, Size, Theme};
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 const CENTER_LINE_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 1.0);
 const BEAT_GRID_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.3);
 const BAR_GRID_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.7);
-const WAVEFORM_STRIP_HEIGHT: u32 = 100;
 
 #[derive(Debug, Clone, Copy)]
 pub enum WaveformOutput {
@@ -28,6 +28,8 @@ struct Drag {
 #[derive(Default)]
 pub struct WaveformState {
 	drag: Option<Drag>,
+	/// Reused viewport RGBA buffer — never bake the full track.
+	pixels: RefCell<Vec<u8>>,
 }
 
 fn playhead_ratio(
@@ -45,57 +47,8 @@ fn playhead_ratio(
 		.clamp(0.0, 1.0)
 }
 
-/// One texel per analysis point. Bake on track load — never on zoom — so wheel
-/// zoom cannot stall the UI or flash a blank frame while a new texture uploads.
-/// Each column is the min–max span of that stride window (signed wave envelope).
-pub fn rasterize_waveform_strip(
-	data: &[analysis::WaveformPoint],
-) -> Option<iced::widget::image::Handle> {
-	if data.is_empty() {
-		return None;
-	}
-	let width = data.len() as u32;
-	let height = WAVEFORM_STRIP_HEIGHT;
-	let mid_y = height as f32 / 2.0;
-	let mut pixels = vec![0u8; (width * height * 4) as usize];
-
-	for px in pixels.chunks_exact_mut(4) {
-		px[3] = 51;
-	}
-
-	let sample_y = |amp: f32| -> f32 {
-		(mid_y - amp.clamp(-1.0, 1.0) * (mid_y - 1.0)).clamp(0.0, (height - 1) as f32)
-	};
-
-	for (x, p) in data.iter().enumerate() {
-		let y_top = sample_y(p.max);
-		let y_bot = sample_y(p.min);
-		let mut y0 = y_top.min(y_bot).floor() as i32;
-		let mut y1 = y_top.max(y_bot).ceil() as i32;
-		if y1 <= y0 {
-			y1 = y0 + 1;
-		}
-		y0 = y0.clamp(0, height as i32 - 1);
-		y1 = y1.clamp(y0, height as i32 - 1);
-		let ru = (p.color[0] * 255.0).clamp(0.0, 255.0) as u8;
-		let gu = (p.color[1] * 255.0).clamp(0.0, 255.0) as u8;
-		let bu = (p.color[2] * 255.0).clamp(0.0, 255.0) as u8;
-		let x = x as u32;
-		for py in y0..=y1 {
-			let idx = ((py as u32 * width + x) * 4) as usize;
-			pixels[idx] = ru;
-			pixels[idx + 1] = gu;
-			pixels[idx + 2] = bu;
-			pixels[idx + 3] = 255;
-		}
-	}
-
-	Some(iced::widget::image::Handle::from_rgba(width, height, pixels))
-}
-
 pub struct Waveform<'a> {
 	data: &'a [analysis::WaveformPoint],
-	strip: Option<&'a iced::widget::image::Handle>,
 	anchor: Arc<AtomicU64>,
 	anchor_ns: Arc<AtomicU64>,
 	speed: Arc<AtomicU32>,
@@ -110,7 +63,6 @@ pub struct Waveform<'a> {
 impl<'a> Waveform<'a> {
 	pub fn new(
 		data: &'a [analysis::WaveformPoint],
-		strip: Option<&'a iced::widget::image::Handle>,
 		anchor: Arc<AtomicU64>,
 		anchor_ns: Arc<AtomicU64>,
 		speed: Arc<AtomicU32>,
@@ -123,7 +75,6 @@ impl<'a> Waveform<'a> {
 	) -> Self {
 		Self {
 			data,
-			strip,
 			anchor,
 			anchor_ns,
 			speed,
@@ -176,6 +127,13 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		bounds: Rectangle,
 		cursor: mouse::Cursor,
 	) -> Option<canvas::Action<WaveformOutput>> {
+		match event {
+			canvas::Event::Window(iced::window::Event::RedrawRequested(_)) if self.is_playing => {
+				return Some(canvas::Action::request_redraw());
+			}
+			_ => {}
+		}
+
 		let cursor_position = cursor.position_in(bounds)?;
 
 		match event {
@@ -227,7 +185,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 	fn draw(
 		&self,
-		_state: &Self::State,
+		state: &Self::State,
 		renderer: &iced::Renderer,
 		_theme: &Theme,
 		bounds: Rectangle,
@@ -240,75 +198,90 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		let height = bounds.height;
 		let ppp = self.pixels_per_point();
 
-		if !self.data.is_empty() && ppp > 0.0 {
+		if !self.data.is_empty() && ppp > 0.0 && width > 0.0 && height > 0.0 {
 			let count = self.data.len() as f64;
 			let current_index = self.pos() * count;
 			let center_x = width / 2.0;
 			let samples_per_point = analysis::WAVEFORM_STRIDE as f64;
 			let mid_y = height / 2.0;
 			let y_scale = (mid_y - 1.0).max(1.0);
-			let scroll_px = current_index * ppp;
+			let data_step = 1.0 / ppp;
 
-			if ppp >= 1.0 {
-				// Zoomed in: continuous float blit. Linear avoids Nearest edge crawling
-				// that reads as uneven scroll when upscaling the strip.
-				if let Some(handle) = self.strip {
-					let track_px = (count * ppp) as f32;
-					let x = center_x - scroll_px as f32;
-					let img = iced::advanced::image::Image::new(handle.clone())
-						.filter_method(iced::advanced::image::FilterMethod::Linear)
-						.snap(false);
-					frame.draw_image(
-						Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
-						img,
-					);
+			// Bake only the visible viewport. A full-track strip is hundreds of MB and
+			// hitching its blit every frame made scroll speed feel uneven (disc too).
+			let px_w = width.ceil().max(1.0) as u32;
+			let px_h = height.ceil().max(1.0) as u32;
+			let needed = (px_w * px_h * 4) as usize;
+			let mut pixels = state.pixels.borrow_mut();
+			if pixels.len() != needed {
+				pixels.resize(needed, 0);
+			}
+			for px in pixels.chunks_exact_mut(4) {
+				px[0] = 0;
+				px[1] = 0;
+				px[2] = 0;
+				px[3] = 51;
+			}
+
+			for col in 0..px_w {
+				let index_f = current_index + (col as f64 + 0.5 - center_x as f64) / ppp;
+				if index_f < 0.0 || index_f >= count {
+					continue;
 				}
-			} else {
-				// Zoomed out: aggregate in integer scroll space (stable sample sets),
-				// then shift by the subpixel fraction so motion stays smooth.
-				let scroll_base = scroll_px.floor();
-				let fract = (scroll_px - scroll_base) as f32;
-				let cols = width.ceil() as usize + 1; // +1 covers the subpixel shift
-				for col in 0..cols {
-					let wf_x0 = scroll_base + col as f64 - center_x as f64;
-					let wf_x1 = wf_x0 + 1.0;
-					let i0f = wf_x0 / ppp;
-					let i1f = wf_x1 / ppp;
-					if i1f <= 0.0 || i0f >= count {
-						continue;
-					}
-					let i0 = i0f.floor().max(0.0) as usize;
-					let i1 = i1f.ceil().min(count).max(i0 as f64 + 1.0) as usize;
-					let i1 = i1.min(self.data.len());
-					if i0 >= i1 {
-						continue;
-					}
+				let i0 = index_f.floor().max(0.0) as usize;
+				let i1 = (index_f + data_step)
+					.ceil()
+					.min(count)
+					.max(i0 as f64 + 1.0) as usize;
+				let i1 = i1.min(self.data.len());
+				if i0 >= i1 {
+					continue;
+				}
 
-					let mut lo = f32::INFINITY;
-					let mut hi = f32::NEG_INFINITY;
-					let mut best_color = [0.5f32, 0.5, 0.5];
-					let mut best_amp = -1.0f32;
-					for p in &self.data[i0..i1] {
-						lo = lo.min(p.min);
-						hi = hi.max(p.max);
-						let amp = p.min.abs().max(p.max.abs());
-						if amp >= best_amp {
-							best_amp = amp;
-							best_color = p.color;
-						}
+				let mut lo = f32::INFINITY;
+				let mut hi = f32::NEG_INFINITY;
+				let mut best_color = [0.5f32, 0.5, 0.5];
+				let mut best_amp = -1.0f32;
+				for p in &self.data[i0..i1] {
+					lo = lo.min(p.min);
+					hi = hi.max(p.max);
+					let amp = p.min.abs().max(p.max.abs());
+					if amp >= best_amp {
+						best_amp = amp;
+						best_color = p.color;
 					}
+				}
 
-					let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
-					let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
-					let top = y_top.min(y_bot);
-					let h = (y_bot - y_top).abs().max(1.0);
-					frame.fill_rectangle(
-						Point::new(col as f32 - fract, top),
-						Size::new(1.0, h),
-						Color::from_rgb(best_color[0], best_color[1], best_color[2]),
-					);
+				let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+				let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+				let mut y0 = y_top.min(y_bot).floor() as i32;
+				let mut y1 = y_top.max(y_bot).ceil() as i32;
+				if y1 <= y0 {
+					y1 = y0 + 1;
+				}
+				y0 = y0.clamp(0, px_h as i32 - 1);
+				y1 = y1.clamp(y0, px_h as i32 - 1);
+				let ru = (best_color[0] * 255.0).clamp(0.0, 255.0) as u8;
+				let gu = (best_color[1] * 255.0).clamp(0.0, 255.0) as u8;
+				let bu = (best_color[2] * 255.0).clamp(0.0, 255.0) as u8;
+				for py in y0..=y1 {
+					let idx = ((py as u32 * px_w + col) * 4) as usize;
+					pixels[idx] = ru;
+					pixels[idx + 1] = gu;
+					pixels[idx + 2] = bu;
+					pixels[idx + 3] = 255;
 				}
 			}
+
+			let handle = iced::widget::image::Handle::from_rgba(px_w, px_h, pixels.clone());
+			drop(pixels);
+			let img = iced::advanced::image::Image::new(handle)
+				.filter_method(iced::advanced::image::FilterMethod::Nearest)
+				.snap(false);
+			frame.draw_image(
+				Rectangle::new(Point::ORIGIN, Size::new(width, height)),
+				img,
+			);
 
 			frame.fill_rectangle(
 				Point::new(center_x - 1.0, 0.0),
