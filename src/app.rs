@@ -245,7 +245,9 @@ impl App {
 		};
 
 		subs.push(time_sub);
-		subs.push(crate::midi::listener(Message::Midi));
+		if !audio::dummy_scroll_enabled() {
+			subs.push(crate::midi::listener(Message::Midi));
+		}
 
 		if let Some(roots) = &self.scanning_roots {
 			subs.push(library_scanner(roots.clone()));
@@ -268,6 +270,9 @@ impl App {
 					self.frame_dt_sum += dt_ms;
 					self.frame_dt_n += 1;
 					self.frame_dt_max = self.frame_dt_max.max(dt_ms);
+					if dt_ms > 28.0 {
+						eprintln!("[enfuse] FRAME SPIKE {dt_ms:.1}ms");
+					}
 					let should_log = self
 						.frame_log_at
 						.map(|t| now.duration_since(t).as_secs_f32() >= 1.0)
@@ -283,6 +288,8 @@ impl App {
 						self.frame_dt_max = 0.0;
 						self.frame_log_at = Some(now);
 					}
+					// Skip wipe/metronome work in dummy isolation.
+					return Task::none();
 				}
 				self.tick_wipe(dt);
 				self.tick_bpm_anim(dt);

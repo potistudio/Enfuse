@@ -136,7 +136,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 	) -> Option<canvas::Action<WaveformOutput>> {
 		match event {
 			canvas::Event::Window(iced::window::Event::RedrawRequested(_))
-				if self.is_playing || audio::dummy_scroll_enabled() =>
+				if self.is_playing && !audio::dummy_scroll_enabled() =>
 			{
 				return Some(canvas::Action::request_redraw());
 			}
