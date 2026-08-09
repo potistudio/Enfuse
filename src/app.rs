@@ -2,8 +2,6 @@ use iced::futures::SinkExt;
 use iced::widget::canvas::{Cache, Canvas};
 use iced::widget::{button, column, container, progress_bar, row, slider, stack, text, vertical_slider};
 use iced::{Color, Element, Length, Subscription, Task, Theme};
-use ringbuf::traits::Consumer as ConsumerTrait;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -13,7 +11,6 @@ use crate::library::{self, Library, Track};
 use crate::ui::browser::{self, BrowserView};
 use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
-use crate::ui::spectrum::Spectrum;
 use crate::ui::waveform::{
 	OverviewWaveform, Waveform, WaveformOutput, build_overview,
 };
@@ -26,7 +23,6 @@ struct DeckState {
 	volume: f32,
 	loading: Option<PathBuf>,
 	progress: f32,
-	spectrum_buf: VecDeque<f32>,
 	overview_cache: Cache,
 	waveform: Vec<analysis::WaveformPoint>,
 	overview_waveform: Vec<analysis::WaveformPoint>,
@@ -53,7 +49,6 @@ impl Default for DeckState {
 			volume: 1.0,
 			loading: None,
 			progress: 0.0,
-			spectrum_buf: VecDeque::with_capacity(2048),
 			overview_cache: Cache::default(),
 			waveform: Vec::new(),
 			overview_waveform: Vec::new(),
@@ -79,9 +74,6 @@ pub(super) struct App {
 	audio_engine: AudioEngine,
 	crossfader: f32,
 
-	// Spectrum
-	spectrum_display: Vec<f32>,
-
 	// Library browser
 	library: Library,
 	browser_search: String,
@@ -94,7 +86,6 @@ pub(super) struct App {
 	scan_count: usize,
 
 	last_tick: Option<std::time::Instant>,
-	last_spectrum: Option<std::time::Instant>,
 }
 
 impl Default for App {
@@ -104,7 +95,6 @@ impl Default for App {
 		Self {
 			audio_engine: AudioEngine::new(),
 			crossfader: 0.0,
-			spectrum_display: Vec::new(),
 			decks: (0..DECK_COUNT).map(|_| DeckState::default()).collect(),
 			library,
 			browser_search: String::new(),
@@ -114,7 +104,6 @@ impl Default for App {
 			scanning_roots: None,
 			scan_count: 0,
 			last_tick: None,
-			last_spectrum: None,
 		}
 	}
 }
@@ -252,15 +241,6 @@ impl App {
 				};
 				self.last_tick = Some(now);
 				self.tick_wipe(dt);
-				// Spectrum FFT stalls the UI thread — keep it off the vsync hot path.
-				if self
-					.last_spectrum
-					.map(|t| now.duration_since(t).as_secs_f32() >= 0.15)
-					.unwrap_or(true)
-				{
-					self.last_spectrum = Some(now);
-					self.tick_spectrum();
-				}
 				self.tick_bpm_anim(dt);
 				for deck in &self.audio_engine.decks {
 					deck.lock().unwrap().tick_metronome();
@@ -541,48 +521,6 @@ impl App {
 		}
 	}
 
-	fn tick_spectrum(&mut self) {
-		let fetch_deck = |deck_mutex: &Mutex<audio::Deck>, buf: &mut VecDeque<f32>| {
-			let deck = deck_mutex.lock().unwrap();
-			let mut cons_guard = deck.monitor_consumer.lock().unwrap();
-			if let Some(consumer) = cons_guard.as_mut() {
-				while let Some(s) = consumer.try_pop() {
-					buf.push_back(s);
-				}
-			}
-		};
-
-		for (id, deck) in self.audio_engine.decks.iter().enumerate() {
-			fetch_deck(deck, &mut self.decks[id].spectrum_buf);
-			while self.decks[id].spectrum_buf.len() > 2048 {
-				self.decks[id].spectrum_buf.pop_front();
-			}
-		}
-
-		let window_size = 1024;
-		let mut mix_buf = vec![0.0; window_size];
-
-		// Deck 0 ("A") is attenuated on the positive crossfader side, deck 1 ("B") on the negative side.
-		for (id, state) in self.decks.iter().enumerate() {
-			let mut vol_mult = state.volume;
-			if id == 0 && self.crossfader > 0.0 {
-				vol_mult *= 1.0 - self.crossfader;
-			} else if id == 1 && self.crossfader < 0.0 {
-				vol_mult *= 1.0 + self.crossfader;
-			}
-
-			let len = state.spectrum_buf.len();
-			let start = len.saturating_sub(window_size);
-			for (i, sample) in state.spectrum_buf.iter().skip(start).take(window_size).enumerate() {
-				if i < mix_buf.len() {
-					mix_buf[i] += sample * vol_mult;
-				}
-			}
-		}
-
-		self.spectrum_display = analysis::compute_spectrum(&mix_buf);
-	}
-
 	pub(super) fn view(&self) -> Element<'_, Message> {
 		// Snapshot deck playback params quickly so we don't hold audio locks during layout.
 		let snaps: Vec<DeckSnap> = self
@@ -748,20 +686,10 @@ impl App {
 		.align_x(iced::Alignment::Center)
 		.width(Length::Shrink);
 
-		// --- Spectrum ---
-		let spectrum: Element<Message> = Element::from(
-			Canvas::new(Spectrum {
-				data: &self.spectrum_display,
-			})
-			.width(Length::Fill)
-			.height(Length::Fixed(120.0)),
-		)
-		.map(|()| Message::Noop);
-
 		// --- Layout ---
 		let controls_row = row![deck_a_final, mixer_view, deck_b_final].padding(20).spacing(20);
 
-		let main_ui = column![waveform_a, waveform_b, controls_row, spectrum]
+		let main_ui = column![waveform_a, waveform_b, controls_row]
 			.spacing(10)
 			.height(Length::Fill);
 

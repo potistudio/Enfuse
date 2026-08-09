@@ -1,7 +1,5 @@
 use crate::analysis;
 
-use ringbuf::HeapRb;
-use ringbuf::traits::{Producer, Split};
 use rodio::*;
 use std::fs::File;
 use std::io::BufReader;
@@ -9,12 +7,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-type RingBuffer = HeapRb<f32>;
-type RbProducer = <RingBuffer as Split>::Prod;
-// Explicitly public type alias if needed or just use RbConsumer
-#[allow(dead_code)]
-pub type RbConsumer = <RingBuffer as Split>::Cons;
 
 pub const DECK_COUNT: usize = 2;
 
@@ -167,8 +159,7 @@ pub struct Deck {
 	pub file_path: Option<PathBuf>,
 	pub is_playing: bool,
 	pub volume: f32,
-	pub user_speed: f32,                                  // The speed slider setting
-	pub monitor_consumer: Arc<Mutex<Option<RbConsumer>>>, // For visualizer
+	pub user_speed: f32, // The speed slider setting
 
 	// Scratch Control
 	pub control_cursor: Arc<AtomicU64>,
@@ -203,7 +194,6 @@ impl Deck {
 			is_playing: false,
 			volume: 1.0,
 			user_speed: 1.0,
-			monitor_consumer: Arc::new(Mutex::new(None)),
 			control_cursor: Arc::new(AtomicU64::new(0)),
 			visual_anchor: Arc::new(AtomicU64::new(0)),
 			visual_anchor_ns: Arc::new(AtomicU64::new(0)),
@@ -250,15 +240,8 @@ impl Deck {
 				// EQ Source
 				let eq_source = EqSource::new(scratch_source, self.low.clone(), self.mid.clone(), self.high.clone());
 
-				// Spy for Spectrum
-				let rb = RingBuffer::new(4096);
-				let (prod, cons) = rb.split();
-				*self.monitor_consumer.lock().unwrap() = Some(cons);
-
-				let source = SpySource::new(eq_source, prod);
-
 				let player = Player::connect_new(&self.mixer);
-				player.append(source);
+				player.append(eq_source);
 				player.set_volume(self.volume);
 				// We do NOT use player.set_speed, we use our internal speed
 
@@ -819,62 +802,5 @@ impl Source for ScratchSource {
 	}
 	fn total_duration(&self) -> Option<Duration> {
 		None
-	}
-}
-
-// Spy Source Wrapper for Analysis
-pub struct SpySource<I, P>
-where
-	I: Source<Item = f32>,
-	P: Producer<Item = f32>,
-{
-	input: I,
-	producer: P,
-}
-
-impl<I, P> SpySource<I, P>
-where
-	I: Source<Item = f32>,
-	P: Producer<Item = f32>,
-{
-	pub fn new(input: I, producer: P) -> Self {
-		Self { input, producer }
-	}
-}
-
-impl<I, P> Iterator for SpySource<I, P>
-where
-	I: Source<Item = f32>,
-	P: Producer<Item = f32>,
-{
-	type Item = f32;
-
-	fn next(&mut self) -> Option<Self::Item> {
-		let sample = self.input.next()?;
-		let _ = self.producer.try_push(sample); // push copies? push takes value.
-		// If push fails (full), we just ignore.
-		Some(sample)
-	}
-}
-
-impl<I, P> Source for SpySource<I, P>
-where
-	I: Source<Item = f32>,
-	P: Producer<Item = f32>,
-{
-	fn current_span_len(&self) -> Option<usize> {
-		self.input.current_span_len()
-	}
-
-	fn channels(&self) -> ChannelCount {
-		self.input.channels()
-	}
-
-	fn sample_rate(&self) -> SampleRate {
-		self.input.sample_rate()
-	}
-
-	fn total_duration(&self) -> Option<Duration> {
-		self.input.total_duration()
 	}
 }
