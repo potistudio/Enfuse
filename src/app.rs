@@ -3,7 +3,6 @@ use iced::widget::canvas::{Cache, Canvas};
 use iced::widget::{button, column, container, progress_bar, row, slider, stack, text, vertical_slider};
 use iced::{Color, Element, Length, Subscription, Task, Theme};
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use crate::analysis;
 use crate::audio::{self, AudioEngine, DECK_COUNT, DeckData};
