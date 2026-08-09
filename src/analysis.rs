@@ -433,17 +433,69 @@ fn resolve_tempo_lag(
 	best as f32
 }
 
+/// Spectrum FFT size used by the live mixer (see app tick).
+const SPECTRUM_FFT_SIZE: usize = 1024;
+
 pub fn compute_spectrum(samples: &[f32]) -> Vec<f32> {
-	let mut planner = FftPlanner::new();
 	let window_size = samples.len();
 	if window_size == 0 {
 		return Vec::new();
 	}
+
+	// Hot path: reuse planner + Hanning for the fixed 1024-sample mixer window.
+	if window_size == SPECTRUM_FFT_SIZE {
+		use std::cell::RefCell;
+		use std::sync::Arc;
+
+		struct SpectrumFft {
+			fft: Arc<dyn rustfft::Fft<f32>>,
+			window: Vec<f32>,
+			buffer: Vec<Complex<f32>>,
+			scratch: Vec<Complex<f32>>,
+		}
+
+		thread_local! {
+			static SPECTRUM_FFT: RefCell<SpectrumFft> = RefCell::new({
+				let mut planner = FftPlanner::new();
+				let fft = planner.plan_fft_forward(SPECTRUM_FFT_SIZE);
+				let window: Vec<f32> = (0..SPECTRUM_FFT_SIZE)
+					.map(|i| {
+						0.5 * (1.0
+							- (2.0 * PI * i as f32 / (SPECTRUM_FFT_SIZE as f32 - 1.0)).cos())
+					})
+					.collect();
+				let scratch_len = fft.get_inplace_scratch_len().max(SPECTRUM_FFT_SIZE);
+				SpectrumFft {
+					fft,
+					window,
+					buffer: vec![Complex::new(0.0, 0.0); SPECTRUM_FFT_SIZE],
+					scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+				}
+			});
+		}
+
+		return SPECTRUM_FFT.with(|cell| {
+			let mut state = cell.borrow_mut();
+			for i in 0..SPECTRUM_FFT_SIZE {
+				let s = samples.get(i).copied().unwrap_or(0.0);
+				state.buffer[i] = Complex::new(s * state.window[i], 0.0);
+			}
+			let SpectrumFft {
+				fft,
+				buffer,
+				scratch,
+				..
+			} = &mut *state;
+			fft.process_with_scratch(buffer, scratch);
+			buffer.iter().take(SPECTRUM_FFT_SIZE / 2).map(|c| c.norm()).collect()
+		});
+	}
+
+	let mut planner = FftPlanner::new();
 	let fft = planner.plan_fft_forward(window_size);
 
-	// Hanning Window
 	let window: Vec<f32> = (0..window_size)
-		.map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (window_size as f32 - 1.0)).cos()))
+		.map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (window_size as f32 - 1.0)).cos()))
 		.collect();
 
 	let mut buffer: Vec<Complex<f32>> = samples
@@ -452,7 +504,6 @@ pub fn compute_spectrum(samples: &[f32]) -> Vec<f32> {
 		.map(|(&s, &w)| Complex::new(s * w, 0.0))
 		.collect();
 
-	// Pad if needed (though we expect exact size usually)
 	if buffer.len() < window_size {
 		buffer.resize(window_size, Complex::new(0.0, 0.0));
 	}
@@ -460,6 +511,5 @@ pub fn compute_spectrum(samples: &[f32]) -> Vec<f32> {
 	let mut scratch = vec![Complex::new(0.0, 0.0); window_size];
 	fft.process_with_scratch(&mut buffer, &mut scratch);
 
-	// Return magnitudes (half spectrum)
 	buffer.iter().take(window_size / 2).map(|c| c.norm()).collect()
 }
