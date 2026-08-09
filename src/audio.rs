@@ -28,6 +28,16 @@ impl AudioEngine {
 		let _stream = DeviceSinkBuilder::open_default_sink().unwrap();
 		let mixer = _stream.mixer().clone();
 
+		// Visual playhead tracks sample *generation*; audible output lags by the
+		// device buffer. Subtract that so zoomed waveform/grid match what you hear.
+		let cfg = _stream.config();
+		let sr = cfg.sample_rate().get() as f64;
+		let latency_secs = match cfg.buffer_size() {
+			cpal::BufferSize::Fixed(frames) if sr > 0.0 => *frames as f64 / sr,
+			_ => 0.05,
+		};
+		set_output_latency_secs(latency_secs);
+
 		let decks = (0..DECK_COUNT)
 			.map(|_| Arc::new(Mutex::new(Deck::new(mixer.clone()))))
 			.collect();
@@ -260,7 +270,8 @@ impl Deck {
 
 	pub fn pause(&mut self) {
 		if self.is_playing {
-			let visual = visual_playhead_frames(
+			// Keep the sample cursor at the generation position (not latency-compensated).
+			let visual = generation_playhead_frames(
 				&self.visual_anchor,
 				&self.visual_anchor_ns,
 				&self.control_speed,
@@ -327,7 +338,7 @@ impl Deck {
 		if !self.is_playing || self.sample_rate == 0 {
 			return;
 		}
-		let visual = visual_playhead_frames(
+		let visual = generation_playhead_frames(
 			&self.visual_anchor,
 			&self.visual_anchor_ns,
 			&self.control_speed,
@@ -418,7 +429,7 @@ impl Deck {
 		let beat_duration = 60.0 / self.bpm;
 
 		// 現在の拍番号を計算（beat_offsetを考慮）
-		let beats_since_offset = (pos_secs - self.beat_offset + 0.033) / beat_duration;
+		let beats_since_offset = (pos_secs - self.beat_offset) / beat_duration;
 		let current_beat = beats_since_offset.floor() as i32;
 
 		// 新しい拍かつ有効な位置（beat_offset以降）なら音を鳴らす
@@ -459,9 +470,19 @@ fn mono_ns() -> u64 {
 	START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
-/// Playhead for drawing. Extrapolates from the latest audio-callback reseat so
-/// wall-clock drift cannot accumulate (visible as a growing offset when zoomed).
-pub fn visual_playhead_frames(
+/// Output-buffer latency in seconds (set once when the sink opens).
+static OUTPUT_LATENCY_SECS_BITS: AtomicU64 = AtomicU64::new(0);
+
+fn set_output_latency_secs(secs: f64) {
+	OUTPUT_LATENCY_SECS_BITS.store(secs.to_bits(), Ordering::Relaxed);
+}
+
+fn output_latency_secs() -> f64 {
+	f64::from_bits(OUTPUT_LATENCY_SECS_BITS.load(Ordering::Relaxed))
+}
+
+/// Generation cursor extrapolated from the latest audio-callback reseat.
+fn generation_playhead_frames(
 	anchor: &AtomicU64,
 	anchor_ns: &AtomicU64,
 	speed: &AtomicU32,
@@ -479,6 +500,24 @@ pub fn visual_playhead_frames(
 	let dt = (mono_ns().saturating_sub(t0) as f64 * 1e-9).min(0.25);
 	let speed = u32_to_f32(speed.load(Ordering::Relaxed)) as f64;
 	pos + speed * sample_rate as f64 * dt
+}
+
+/// Playhead for drawing / metronome: generation position minus device output latency
+/// so the center line matches what is coming out of the speakers (zoom amplifies this).
+pub fn visual_playhead_frames(
+	anchor: &AtomicU64,
+	anchor_ns: &AtomicU64,
+	speed: &AtomicU32,
+	sample_rate: u32,
+	is_playing: bool,
+) -> f64 {
+	let pos = generation_playhead_frames(anchor, anchor_ns, speed, sample_rate, is_playing);
+	if !is_playing || sample_rate == 0 {
+		return pos;
+	}
+	let speed = u32_to_f32(speed.load(Ordering::Relaxed)) as f64;
+	let latency_frames = speed * sample_rate as f64 * output_latency_secs();
+	(pos - latency_frames).max(0.0)
 }
 
 /// Reseat visual playhead at the start of a device callback.
