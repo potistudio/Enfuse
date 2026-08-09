@@ -1,10 +1,10 @@
 use crate::analysis;
-use crate::audio::{self, visual_playhead_frames};
+use crate::audio::{self, display_playhead_frames};
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry};
 use iced::{Color, Point, Rectangle, Size, Theme};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::AtomicU64;
 
 const CENTER_LINE_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 1.0);
 const BEAT_GRID_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.3);
@@ -30,18 +30,13 @@ pub struct WaveformState {
 }
 
 fn playhead_ratio(
-	anchor: &AtomicU64,
-	anchor_ns: &AtomicU64,
-	speed: &AtomicU32,
-	sample_rate: u32,
-	is_playing: bool,
+	display: &AtomicU64,
 	duration_frames: f64,
 ) -> f64 {
 	if duration_frames <= 0.0 {
 		return 0.0;
 	}
-	(visual_playhead_frames(anchor, anchor_ns, speed, sample_rate, is_playing) / duration_frames)
-		.clamp(0.0, 1.0)
+	(display_playhead_frames(display) / duration_frames).clamp(0.0, 1.0)
 }
 
 /// Analysis walks interleaved samples by `WAVEFORM_STRIDE`, so each point spans
@@ -66,9 +61,7 @@ fn pixels_per_point(channels: u16, sample_rate: u32, zoom: f32) -> f64 {
 
 pub struct Waveform<'a> {
 	data: &'a [analysis::WaveformPoint],
-	anchor: Arc<AtomicU64>,
-	anchor_ns: Arc<AtomicU64>,
-	speed: Arc<AtomicU32>,
+	display: Arc<AtomicU64>,
 	bpm: f32,
 	beat_offset: f32,
 	sample_rate: u32,
@@ -80,9 +73,7 @@ pub struct Waveform<'a> {
 impl<'a> Waveform<'a> {
 	pub fn new(
 		data: &'a [analysis::WaveformPoint],
-		anchor: Arc<AtomicU64>,
-		anchor_ns: Arc<AtomicU64>,
-		speed: Arc<AtomicU32>,
+		display: Arc<AtomicU64>,
 		bpm: f32,
 		beat_offset: f32,
 		sample_rate: u32,
@@ -92,9 +83,7 @@ impl<'a> Waveform<'a> {
 	) -> Self {
 		Self {
 			data,
-			anchor,
-			anchor_ns,
-			speed,
+			display,
 			bpm,
 			beat_offset,
 			sample_rate,
@@ -106,13 +95,7 @@ impl<'a> Waveform<'a> {
 
 	fn playhead_index(&self) -> f64 {
 		let fpp = frames_per_point(self.channels);
-		let mut idx = visual_playhead_frames(
-			&self.anchor,
-			&self.anchor_ns,
-			&self.speed,
-			self.sample_rate,
-			self.is_playing,
-		) / fpp;
+		let mut idx = display_playhead_frames(&self.display) / fpp;
 		if audio::dummy_scroll_enabled() && !self.data.is_empty() {
 			idx %= self.data.len() as f64;
 		}
@@ -341,9 +324,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 pub struct OverviewWaveform<'a> {
 	data: &'a [analysis::WaveformPoint],
 	full_len: usize,
-	anchor: Arc<AtomicU64>,
-	anchor_ns: Arc<AtomicU64>,
-	speed: Arc<AtomicU32>,
+	display: Arc<AtomicU64>,
 	duration_frames: f64,
 	sample_rate: u32,
 	channels: u16,
@@ -391,9 +372,7 @@ impl<'a> OverviewWaveform<'a> {
 	pub fn new(
 		data: &'a [analysis::WaveformPoint],
 		full_len: usize,
-		anchor: Arc<AtomicU64>,
-		anchor_ns: Arc<AtomicU64>,
-		speed: Arc<AtomicU32>,
+		display: Arc<AtomicU64>,
 		duration_frames: f64,
 		sample_rate: u32,
 		channels: u16,
@@ -404,9 +383,7 @@ impl<'a> OverviewWaveform<'a> {
 		Self {
 			data,
 			full_len,
-			anchor,
-			anchor_ns,
-			speed,
+			display,
 			duration_frames,
 			sample_rate,
 			channels,
@@ -417,14 +394,7 @@ impl<'a> OverviewWaveform<'a> {
 	}
 
 	fn pos(&self) -> f32 {
-		playhead_ratio(
-			&self.anchor,
-			&self.anchor_ns,
-			&self.speed,
-			self.sample_rate,
-			self.is_playing,
-			self.duration_frames,
-		) as f32
+		playhead_ratio(&self.display, self.duration_frames) as f32
 	}
 
 	fn seek_at(bounds: Rectangle, cursor: mouse::Cursor) -> Option<f32> {

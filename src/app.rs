@@ -123,7 +123,11 @@ impl Default for App {
 			app.decks[0].waveform = data.waveform.clone();
 			app.decks[0].zoom_level = 1.0;
 			app.decks[0].bpm_display = data.bpm;
-			app.audio_engine.decks[0].lock().unwrap().load_data(data);
+			{
+				let mut deck = app.audio_engine.decks[0].lock().unwrap();
+				deck.load_data(data);
+				deck.hard_sync_display_playhead();
+			}
 		}
 
 		app
@@ -289,13 +293,17 @@ impl App {
 						self.frame_dt_max = 0.0;
 						self.frame_log_at = Some(now);
 					}
-					// Skip wipe/metronome work in dummy isolation.
+					for deck in &self.audio_engine.decks {
+						deck.lock().unwrap().tick_display_playhead(dt);
+					}
 					return Task::none();
 				}
 				self.tick_wipe(dt);
 				self.tick_bpm_anim(dt);
 				for deck in &self.audio_engine.decks {
-					deck.lock().unwrap().tick_metronome();
+					let mut deck = deck.lock().unwrap();
+					deck.tick_display_playhead(dt);
+					deck.tick_metronome();
 				}
 			}
 			Message::Noop => {}
@@ -583,9 +591,7 @@ impl App {
 				let deck = d.lock().unwrap();
 				let duration_frames = deck.duration.as_secs_f64() * deck.sample_rate as f64;
 				DeckSnap {
-					anchor: deck.visual_anchor.clone(),
-					anchor_ns: deck.visual_anchor_ns.clone(),
-					speed: deck.control_speed.clone(),
+					display: deck.display_playhead.clone(),
 					duration_frames,
 					sample_rate: deck.sample_rate,
 					channels: deck.channels,
@@ -605,9 +611,7 @@ impl App {
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
 					&state.waveform,
-					snap.anchor.clone(),
-					snap.anchor_ns.clone(),
-					snap.speed.clone(),
+					snap.display.clone(),
 					snap.bpm,
 					snap.beat_offset,
 					snap.sample_rate,
@@ -634,9 +638,7 @@ impl App {
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
 					&state.waveform,
-					snap.anchor.clone(),
-					snap.anchor_ns.clone(),
-					snap.speed.clone(),
+					snap.display.clone(),
 					snap.bpm,
 					snap.beat_offset,
 					snap.sample_rate,
@@ -659,9 +661,7 @@ impl App {
 				Canvas::new(OverviewWaveform::new(
 					&state.overview_waveform,
 					state.waveform.len(),
-					snap.anchor.clone(),
-					snap.anchor_ns.clone(),
-					snap.speed.clone(),
+					snap.display.clone(),
 					snap.duration_frames,
 					snap.sample_rate,
 					snap.channels,
@@ -700,11 +700,8 @@ impl App {
 
 			let disc: Element<Message> = Element::from(
 				Canvas::new(RotatingDisc::new(
-					snap.anchor.clone(),
-					snap.anchor_ns.clone(),
-					snap.speed.clone(),
+					snap.display.clone(),
 					snap.duration_frames,
-					snap.sample_rate,
 					state.bpm_display_prev,
 					state.bpm_display,
 					state.bpm_anim,
@@ -883,9 +880,7 @@ enum ScanInternal {
 // --- Deck View ---
 
 struct DeckSnap {
-	anchor: std::sync::Arc<std::sync::atomic::AtomicU64>,
-	anchor_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
-	speed: std::sync::Arc<std::sync::atomic::AtomicU32>,
+	display: std::sync::Arc<std::sync::atomic::AtomicU64>,
 	duration_frames: f64,
 	sample_rate: u32,
 	channels: u16,

@@ -176,6 +176,8 @@ pub struct Deck {
 	/// Playhead anchor at the start of the last audio callback (for smooth UI).
 	pub visual_anchor: Arc<AtomicU64>,
 	pub visual_anchor_ns: Arc<AtomicU64>,
+	/// Rate-limited playhead for drawing — absorbs UI frame-time spikes.
+	pub display_playhead: Arc<AtomicU64>,
 	pub control_speed: Arc<AtomicU32>,
 
 	// EQ Control (-1.0 - 1.0, 0.0 is flat)
@@ -207,6 +209,7 @@ impl Deck {
 			control_cursor: Arc::new(AtomicU64::new(0)),
 			visual_anchor: Arc::new(AtomicU64::new(0)),
 			visual_anchor_ns: Arc::new(AtomicU64::new(0)),
+			display_playhead: Arc::new(AtomicU64::new(0)),
 			control_speed: Arc::new(AtomicU32::new(f32_to_u32(1.0))),
 			low: Arc::new(AtomicU32::new(f32_to_u32(0.0))),
 			mid: Arc::new(AtomicU32::new(f32_to_u32(0.0))),
@@ -265,6 +268,7 @@ impl Deck {
 
 		self.control_speed.store(f32_to_u32(self.user_speed), Ordering::Relaxed);
 		self.reanchor_visual();
+		self.hard_sync_display_playhead();
 		self.is_playing = true;
 	}
 
@@ -284,6 +288,7 @@ impl Deck {
 			player.pause();
 		}
 		self.is_playing = false;
+		self.hard_sync_display_playhead();
 	}
 
 	pub fn stop(&mut self) {
@@ -307,12 +312,14 @@ impl Deck {
 		self.reanchor_visual_preserving_display();
 		self.user_speed = speed;
 		self.control_speed.store(f32_to_u32(speed), Ordering::Relaxed);
+		self.hard_sync_display_playhead();
 	}
 
 	// Direct speed control for scratching
 	pub fn set_scratch_speed(&mut self, speed: f32) {
 		self.reanchor_visual_preserving_display();
 		self.control_speed.store(f32_to_u32(speed), Ordering::Relaxed);
+		self.hard_sync_display_playhead();
 	}
 
 	pub fn seek_to(&mut self, pos: Duration) {
@@ -324,12 +331,50 @@ impl Deck {
 	fn store_cursor(&self, frame: f64) {
 		self.control_cursor.store(f64_to_u64(frame), Ordering::Relaxed);
 		self.reanchor_visual();
+		self.hard_sync_display_playhead();
 	}
 
 	fn reanchor_visual(&self) {
 		let frame = self.control_cursor.load(Ordering::Relaxed);
 		self.visual_anchor.store(frame, Ordering::Relaxed);
 		self.visual_anchor_ns.store(mono_ns(), Ordering::Relaxed);
+	}
+
+	pub fn hard_sync_display_playhead(&self) {
+		let target = visual_playhead_frames(
+			&self.visual_anchor,
+			&self.visual_anchor_ns,
+			&self.control_speed,
+			self.sample_rate,
+			self.is_playing || dummy_scroll_enabled(),
+		);
+		self.display_playhead.store(f64_to_u64(target), Ordering::Relaxed);
+	}
+
+	/// Advance the on-screen playhead with a per-frame speed cap so UI frame spikes
+	/// (30–100ms+) do not become scroll jumps. Softly tracks the true visual target.
+	pub fn tick_display_playhead(&self, dt: f32) {
+		let playing = self.is_playing || dummy_scroll_enabled();
+		let target = visual_playhead_frames(
+			&self.visual_anchor,
+			&self.visual_anchor_ns,
+			&self.control_speed,
+			self.sample_rate,
+			playing,
+		);
+		if !playing || self.sample_rate == 0 {
+			self.display_playhead.store(f64_to_u64(target), Ordering::Relaxed);
+			return;
+		}
+
+		let cur = u64_to_f64(self.display_playhead.load(Ordering::Relaxed));
+		let speed = u32_to_f32(self.control_speed.load(Ordering::Relaxed)) as f64;
+		// Never advance more than ~1/45s of audio in a single UI frame.
+		let dt_c = (dt as f64).clamp(0.0, 1.0 / 45.0);
+		let coast = cur + speed * self.sample_rate as f64 * dt_c;
+		const K: f64 = 0.18;
+		let next = coast + K * (target - coast);
+		self.display_playhead.store(f64_to_u64(next), Ordering::Relaxed);
 	}
 
 	/// Rebase the visual clock at the current displayed position before a speed change
@@ -544,6 +589,10 @@ fn generation_playhead_frames(
 	let dt = (mono_ns().saturating_sub(t0) as f64 * 1e-9).min(0.25);
 	let speed = u32_to_f32(speed.load(Ordering::Relaxed)) as f64;
 	pos + speed * sample_rate as f64 * dt
+}
+
+pub fn display_playhead_frames(display: &AtomicU64) -> f64 {
+	u64_to_f64(display.load(Ordering::Relaxed))
 }
 
 /// Playhead for drawing / metronome: generation position minus device output latency
