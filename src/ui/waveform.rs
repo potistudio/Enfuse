@@ -250,12 +250,13 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let scroll_px = current_index * ppp;
 
 			if ppp >= 1.0 {
-				// Zoomed in: continuous float blit — even scroll speed, Nearest only upscales.
+				// Zoomed in: continuous float blit. Linear avoids Nearest edge crawling
+				// that reads as uneven scroll when upscaling the strip.
 				if let Some(handle) = self.strip {
 					let track_px = (count * ppp) as f32;
 					let x = center_x - scroll_px as f32;
 					let img = iced::advanced::image::Image::new(handle.clone())
-						.filter_method(iced::advanced::image::FilterMethod::Nearest)
+						.filter_method(iced::advanced::image::FilterMethod::Linear)
 						.snap(false);
 					frame.draw_image(
 						Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),

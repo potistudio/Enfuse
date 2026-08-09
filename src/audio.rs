@@ -242,8 +242,6 @@ impl Deck {
 				let scratch_source = ScratchSource::new(
 					self.samples.clone(),
 					self.control_cursor.clone(),
-					self.visual_anchor.clone(),
-					self.visual_anchor_ns.clone(),
 					self.control_speed.clone(),
 					self.channels,
 					self.sample_rate,
@@ -310,14 +308,14 @@ impl Deck {
 
 	// Standard speed slider
 	pub fn set_speed(&mut self, speed: f32) {
+		self.reanchor_visual_preserving_display();
 		self.user_speed = speed;
-		// Only apply if we are "playing" (not scratching overrides)
-		// For now, simple logic:
 		self.control_speed.store(f32_to_u32(speed), Ordering::Relaxed);
 	}
 
 	// Direct speed control for scratching
 	pub fn set_scratch_speed(&mut self, speed: f32) {
+		self.reanchor_visual_preserving_display();
 		self.control_speed.store(f32_to_u32(speed), Ordering::Relaxed);
 	}
 
@@ -335,6 +333,23 @@ impl Deck {
 	fn reanchor_visual(&self) {
 		let frame = self.control_cursor.load(Ordering::Relaxed);
 		self.visual_anchor.store(frame, Ordering::Relaxed);
+		self.visual_anchor_ns.store(mono_ns(), Ordering::Relaxed);
+	}
+
+	/// Rebase the visual clock at the current displayed position before a speed change
+	/// so extrapolation does not rewrite history with the new rate.
+	fn reanchor_visual_preserving_display(&self) {
+		if !self.is_playing || self.sample_rate == 0 {
+			return;
+		}
+		let visual = visual_playhead_frames(
+			&self.visual_anchor,
+			&self.visual_anchor_ns,
+			&self.control_speed,
+			self.sample_rate,
+			true,
+		);
+		self.visual_anchor.store(f64_to_u64(visual), Ordering::Relaxed);
 		self.visual_anchor_ns.store(mono_ns(), Ordering::Relaxed);
 	}
 
@@ -454,7 +469,8 @@ fn mono_ns() -> u64 {
 }
 
 /// Playhead for drawing. Audio only advances the sample cursor inside the device
-/// callback (often a large buffer), so UI must extrapolate from the callback start.
+/// callback (often a large buffer), so UI extrapolates from the last explicit
+/// reanchor (play / seek / speed change) using the wall clock.
 pub fn visual_playhead_frames(
 	anchor: &AtomicU64,
 	anchor_ns: &AtomicU64,
@@ -470,51 +486,9 @@ pub fn visual_playhead_frames(
 	if t0 == 0 {
 		return pos;
 	}
-	let dt = (mono_ns().saturating_sub(t0) as f64 * 1e-9).min(0.25);
+	let dt = mono_ns().saturating_sub(t0) as f64 * 1e-9;
 	let speed = u32_to_f32(speed.load(Ordering::Relaxed)) as f64;
 	pos + speed * sample_rate as f64 * dt
-}
-
-/// Reseat the visual playhead at an audio-callback boundary without a sawtooth jump.
-///
-/// Hard-syncing to the sample cursor every buffer makes scroll speed pulse: the UI
-/// extrapolates forward between callbacks, then snaps when the next buffer arrives
-/// early/late. Instead, keep display continuity and only partially correct toward
-/// the real cursor (PLL-style phase lock).
-fn reanchor_visual_soft(
-	visual_anchor: &AtomicU64,
-	visual_anchor_ns: &AtomicU64,
-	cursor_bits: u64,
-	speed_bits: u32,
-	sample_rate: u32,
-	now_ns: u64,
-) {
-	let actual = u64_to_f64(cursor_bits);
-	let prev_ns = visual_anchor_ns.load(Ordering::Relaxed);
-	if prev_ns == 0 || sample_rate == 0 {
-		visual_anchor.store(cursor_bits, Ordering::Relaxed);
-		visual_anchor_ns.store(now_ns, Ordering::Relaxed);
-		return;
-	}
-
-	let speed = u32_to_f32(speed_bits) as f64;
-	let prev_pos = u64_to_f64(visual_anchor.load(Ordering::Relaxed));
-	let dt = (now_ns.saturating_sub(prev_ns) as f64 * 1e-9).min(0.25);
-	let predicted = prev_pos + speed * sample_rate as f64 * dt;
-	let err = actual - predicted;
-
-	// Seek / glitch / pause: snap. Otherwise nudge toward the real cursor.
-	let hard = sample_rate as f64 * 0.05;
-	if err.abs() > hard || speed.abs() < 1e-6 {
-		visual_anchor.store(cursor_bits, Ordering::Relaxed);
-		visual_anchor_ns.store(now_ns, Ordering::Relaxed);
-		return;
-	}
-
-	const BETA: f64 = 0.35;
-	let target = predicted + BETA * err;
-	visual_anchor.store(f64_to_u64(target), Ordering::Relaxed);
-	visual_anchor_ns.store(now_ns, Ordering::Relaxed);
 }
 
 // --- Biquad Implementation ---
@@ -759,23 +733,17 @@ where
 pub struct ScratchSource {
 	samples: Arc<Vec<f32>>,
 	cursor: Arc<AtomicU64>, // f64 index
-	visual_anchor: Arc<AtomicU64>,
-	visual_anchor_ns: Arc<AtomicU64>,
-	speed: Arc<AtomicU32>, // f32 speed
+	speed: Arc<AtomicU32>,  // f32 speed
 	channels: u16,
 	sample_rate: u32,
 	// Internal iteration state
 	channel_cursor: usize,
-	/// Detects a new device callback (gap between next() bursts).
-	last_next_ns: u64,
 }
 
 impl ScratchSource {
 	pub fn new(
 		samples: Arc<Vec<f32>>,
 		cursor: Arc<AtomicU64>,
-		visual_anchor: Arc<AtomicU64>,
-		visual_anchor_ns: Arc<AtomicU64>,
 		speed: Arc<AtomicU32>,
 		channels: u16,
 		sample_rate: u32,
@@ -783,13 +751,10 @@ impl ScratchSource {
 		Self {
 			samples,
 			cursor,
-			visual_anchor,
-			visual_anchor_ns,
 			speed,
 			channels,
 			sample_rate,
 			channel_cursor: 0,
-			last_next_ns: 0,
 		}
 	}
 }
@@ -798,21 +763,6 @@ impl Iterator for ScratchSource {
 	type Item = f32;
 
 	fn next(&mut self) -> Option<Self::Item> {
-		let now = mono_ns();
-		// New audio callback if next() hasn't been called for ~2ms.
-		if self.last_next_ns == 0 || now.saturating_sub(self.last_next_ns) > 2_000_000 {
-			let pos = self.cursor.load(Ordering::Relaxed);
-			reanchor_visual_soft(
-				&self.visual_anchor,
-				&self.visual_anchor_ns,
-				pos,
-				self.speed.load(Ordering::Relaxed),
-				self.sample_rate,
-				now,
-			);
-		}
-		self.last_next_ns = now;
-
 		let pos_bits = self.cursor.load(Ordering::Relaxed);
 		let pos = u64_to_f64(pos_bits);
 		let max_frame = (self.samples.len() / self.channels as usize) as f64 - 1.0;
