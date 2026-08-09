@@ -593,7 +593,10 @@ fn generation_playhead_frames(
 	if t0 == 0 {
 		return pos;
 	}
-	let dt = (mono_ns().saturating_sub(t0) as f64 * 1e-9).min(0.25);
+	// Wall-clock extrapolation must keep running for the whole play session.
+	// A short dt cap was only safe when audio reanchored every buffer; without
+	// that, the playhead froze after the cap (felt like stopping at ~0.25–0.4s).
+	let dt = mono_ns().saturating_sub(t0) as f64 * 1e-9;
 	let speed = u32_to_f32(speed.load(Ordering::Relaxed)) as f64;
 	pos + speed * sample_rate as f64 * dt
 }
