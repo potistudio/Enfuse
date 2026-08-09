@@ -2,6 +2,8 @@ use crate::analysis;
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry};
 use iced::{Color, Point, Rectangle, Size, Theme};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy)]
 pub enum WaveformOutput {
@@ -23,10 +25,17 @@ pub struct WaveformState {
 	pixels: std::cell::RefCell<Vec<u8>>,
 }
 
+fn playhead_ratio(cursor: &AtomicU64, duration_frames: f64) -> f64 {
+	if duration_frames <= 0.0 {
+		return 0.0;
+	}
+	(f64::from_bits(cursor.load(Ordering::Relaxed)) / duration_frames).clamp(0.0, 1.0)
+}
+
 pub struct Waveform<'a> {
 	data: &'a [analysis::WaveformPoint],
-	/// Playhead ratio in 0..1 (f64 for smooth long-track mapping).
-	pos: f64,
+	cursor: Arc<AtomicU64>,
+	duration_frames: f64,
 	bpm: f32,
 	beat_offset: f32,
 	sample_rate: u32,
@@ -37,7 +46,8 @@ pub struct Waveform<'a> {
 impl<'a> Waveform<'a> {
 	pub fn new(
 		data: &'a [analysis::WaveformPoint],
-		pos: f64,
+		cursor: Arc<AtomicU64>,
+		duration_frames: f64,
 		bpm: f32,
 		beat_offset: f32,
 		sample_rate: u32,
@@ -46,13 +56,18 @@ impl<'a> Waveform<'a> {
 	) -> Self {
 		Self {
 			data,
-			pos: pos.clamp(0.0, 1.0),
+			cursor,
+			duration_frames,
 			bpm,
 			beat_offset,
 			sample_rate,
 			zoom,
 			is_playing,
 		}
+	}
+
+	fn pos(&self) -> f64 {
+		playhead_ratio(&self.cursor, self.duration_frames)
 	}
 
 	fn pixels_per_point(&self) -> f64 {
@@ -92,7 +107,7 @@ impl<'a> Waveform<'a> {
 		}
 
 		let count = self.data.len() as f64;
-		let current_index = self.pos * count;
+		let current_index = self.pos() * count;
 		let center_x = width as f64 / 2.0;
 		let mid_y = height as f64 / 2.0;
 		let data_step = 1.0 / ppp;
@@ -328,12 +343,13 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 /// `data` は予めダウンサンプル済みの短い配列を渡すこと（毎フレーム全波形を渡さない）。
 pub struct OverviewWaveform<'a> {
 	data: &'a [analysis::WaveformPoint],
-	/// 元波形点数（詳細ビューの可視範囲計算用）
 	full_len: usize,
-	pos: f32,
+	cursor: Arc<AtomicU64>,
+	duration_frames: f64,
 	bpm: f32,
 	sample_rate: u32,
 	zoom: f32,
+	is_playing: bool,
 	cache: &'a Cache,
 }
 
@@ -374,21 +390,29 @@ impl<'a> OverviewWaveform<'a> {
 	pub fn new(
 		data: &'a [analysis::WaveformPoint],
 		full_len: usize,
-		pos: f32,
+		cursor: Arc<AtomicU64>,
+		duration_frames: f64,
 		bpm: f32,
 		sample_rate: u32,
 		zoom: f32,
+		is_playing: bool,
 		cache: &'a Cache,
 	) -> Self {
 		Self {
 			data,
 			full_len,
-			pos,
+			cursor,
+			duration_frames,
 			bpm,
 			sample_rate,
 			zoom,
+			is_playing,
 			cache,
 		}
+	}
+
+	fn pos(&self) -> f32 {
+		playhead_ratio(&self.cursor, self.duration_frames) as f32
 	}
 
 	fn seek_at(bounds: Rectangle, cursor: mouse::Cursor) -> Option<f32> {
@@ -414,6 +438,14 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 		bounds: Rectangle,
 		cursor: mouse::Cursor,
 	) -> Option<canvas::Action<WaveformOutput>> {
+		if matches!(
+			event,
+			canvas::Event::Window(iced::window::Event::RedrawRequested(_))
+		) && self.is_playing
+		{
+			return Some(canvas::Action::request_redraw());
+		}
+
 		match event {
 			canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
 				let pos = Self::seek_at(bounds, cursor)?;
@@ -497,6 +529,7 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 		let width = bounds.width;
 		let height = bounds.height;
 		let full_len = self.full_len.max(1) as f32;
+		let pos = self.pos();
 
 		let target_beat_width = 128.0 * self.zoom;
 		let samples_per_point = 64.0;
@@ -511,8 +544,8 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 			let visible_points = width / pixels_per_point;
 			let visible_frac = (visible_points / full_len).clamp(0.0, 1.0);
 			let half = visible_frac * 0.5;
-			let left = ((self.pos - half) * width).clamp(0.0, width);
-			let right = ((self.pos + half) * width).clamp(0.0, width);
+			let left = ((pos - half) * width).clamp(0.0, width);
+			let right = ((pos + half) * width).clamp(0.0, width);
 			let vw = (right - left).max(2.0);
 			overlay.fill_rectangle(
 				Point::new(left, 0.0),
@@ -531,7 +564,7 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 			);
 		}
 
-		let play_x = self.pos.clamp(0.0, 1.0) * width;
+		let play_x = pos.clamp(0.0, 1.0) * width;
 		overlay.fill_rectangle(
 			Point::new(play_x - 1.0, 0.0),
 			Size::new(2.0, height),

@@ -1,23 +1,27 @@
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry, Path};
 use iced::{Color, Point, Rectangle, Theme};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 回転ディスクの描画色
 const DISC_COLOR: Color = Color::from_rgba(0.918, 0.918, 0.918, 1.0);
 const LABEL_COLOR: Color = Color::from_rgba(0.3, 0.3, 0.3, 1.0);
 
 pub struct RotatingDisc<'a> {
-	rotation: f32, // ラジアン
+	cursor: Arc<AtomicU64>,
+	duration_frames: f64,
 	bpm_prev: f32,
 	bpm: f32,
-	bpm_anim: f32, // 0.0(切替直後) -> 1.0(表示確定)
+	bpm_anim: f32,
 	is_playing: bool,
 	cache: &'a Cache,
 }
 
 impl<'a> RotatingDisc<'a> {
 	pub fn new(
-		rotation: f32,
+		cursor: Arc<AtomicU64>,
+		duration_frames: f64,
 		bpm_prev: f32,
 		bpm: f32,
 		bpm_anim: f32,
@@ -25,13 +29,22 @@ impl<'a> RotatingDisc<'a> {
 		cache: &'a Cache,
 	) -> Self {
 		Self {
-			rotation,
+			cursor,
+			duration_frames,
 			bpm_prev,
 			bpm,
 			bpm_anim,
 			is_playing,
 			cache,
 		}
+	}
+
+	fn rotation(&self) -> f32 {
+		if self.duration_frames <= 0.0 {
+			return 0.0;
+		}
+		let pos = f64::from_bits(self.cursor.load(Ordering::Relaxed)) / self.duration_frames;
+		(pos.clamp(0.0, 1.0) as f32) * std::f32::consts::PI * 20.0
 	}
 }
 
@@ -48,11 +61,9 @@ impl<'a> canvas::Program<()> for RotatingDisc<'a> {
 		if matches!(
 			event,
 			canvas::Event::Window(iced::window::Event::RedrawRequested(_))
-		) {
-			// Markers spin while playing / during BPM anim — keep vsync loop alive.
-			if self.is_playing || self.bpm_anim < 1.0 {
-				return Some(canvas::Action::request_redraw());
-			}
+		) && (self.is_playing || self.bpm_anim < 1.0)
+		{
+			return Some(canvas::Action::request_redraw());
 		}
 		None
 	}
@@ -65,7 +76,6 @@ impl<'a> canvas::Program<()> for RotatingDisc<'a> {
 		bounds: Rectangle,
 		_cursor: mouse::Cursor,
 	) -> Vec<Geometry> {
-		// BPM animation changes label text — invalidate only then.
 		if self.bpm_anim < 1.0 {
 			self.cache.clear();
 		}
@@ -139,15 +149,15 @@ impl<'a> canvas::Program<()> for RotatingDisc<'a> {
 			}
 		});
 
-		// Spinning markers only — cheap per-frame overlay.
+		let rotation = self.rotation();
 		let mut markers = canvas::Frame::new(renderer, bounds.size());
 		let size = bounds.width.min(bounds.height);
 		let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
 		let radius = size / 2.0 - 2.0;
 		let marker_angles = [
-			self.rotation * 10.0,
-			self.rotation * 10.0 + std::f32::consts::PI / 1.5,
-			self.rotation * 10.0 - std::f32::consts::PI / 1.5,
+			rotation * 10.0,
+			rotation * 10.0 + std::f32::consts::PI / 1.5,
+			rotation * 10.0 - std::f32::consts::PI / 1.5,
 		];
 		let marker_start = radius * 0.25;
 		let marker_end = radius * 0.75;

@@ -94,8 +94,6 @@ pub(super) struct App {
 	scanning_roots: Option<Vec<PathBuf>>,
 	scan_count: usize,
 
-	/// Smoothed UI update rate (from Tick spacing).
-	fps: f32,
 	last_tick: Option<std::time::Instant>,
 }
 
@@ -115,7 +113,6 @@ impl Default for App {
 			browser_scroll_y: 0.0,
 			scanning_roots: None,
 			scan_count: 0,
-			fps: 0.0,
 			last_tick: None,
 		}
 	}
@@ -124,6 +121,7 @@ impl Default for App {
 #[derive(Debug, Clone)]
 pub(super) enum Message {
 	Tick(std::time::Instant),
+	Noop,
 	DeckPlay(usize),
 	DeckPause(usize),
 	DeckLoad(usize),
@@ -226,9 +224,13 @@ impl App {
 		let wipe_active = self.decks.iter().any(|state| state.wipe_animating);
 		let bpm_anim_active = self.decks.iter().any(|state| state.bpm_anim < 1.0);
 
-		let time_sub = if is_playing || wipe_active || bpm_anim_active {
-			// VSync-aligned frames — time::every(16ms) judders against the display.
+		// Playhead canvases self-animate via request_redraw (no full view rebuild).
+		// Only rebuild the widget tree for spectrum / wipe / BPM text animations.
+		let time_sub = if wipe_active || bpm_anim_active {
 			iced::window::frames().map(Message::Tick)
+		} else if is_playing {
+			iced::time::every(std::time::Duration::from_millis(50))
+				.map(|_| Message::Tick(std::time::Instant::now()))
 		} else {
 			Subscription::none()
 		};
@@ -251,14 +253,6 @@ impl App {
 				} else {
 					1.0 / 60.0
 				};
-				if dt > 0.0001 {
-					let inst = 1.0 / dt;
-					self.fps = if self.fps <= 0.0 {
-						inst
-					} else {
-						self.fps * 0.85 + inst * 0.15
-					};
-				}
 				self.last_tick = Some(now);
 				self.tick_wipe(dt);
 				self.tick_spectrum();
@@ -267,6 +261,7 @@ impl App {
 					deck.lock().unwrap().tick_metronome();
 				}
 			}
+			Message::Noop => {}
 			Message::VolumeChanged(id, v) => {
 				self.decks[id].volume = v;
 				self.apply_volumes();
@@ -593,8 +588,11 @@ impl App {
 			.iter()
 			.map(|d| {
 				let deck = d.lock().unwrap();
+				let duration_frames = deck.duration.as_secs_f64() * deck.sample_rate as f64;
 				DeckSnap {
-					pos: deck.get_position_ratio(),
+					cursor: deck.control_cursor.clone(),
+					duration_frames,
+					sample_rate: deck.sample_rate,
 					bpm: deck.bpm,
 					beat_offset: deck.beat_offset,
 					is_playing: deck.is_playing,
@@ -607,15 +605,15 @@ impl App {
 		let build_deck = |id: usize| -> (Element<'_, Message>, Element<'_, Message>, Element<'_, Message>) {
 			let snap = &snaps[id];
 			let state = &self.decks[id];
-			let pos = snap.pos;
 
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
 					&state.waveform,
-					pos,
+					snap.cursor.clone(),
+					snap.duration_frames,
 					snap.bpm,
 					snap.beat_offset,
-					44100,
+					snap.sample_rate,
 					state.zoom_level,
 					snap.is_playing,
 				))
@@ -634,10 +632,12 @@ impl App {
 				Canvas::new(OverviewWaveform::new(
 					&state.overview_waveform,
 					state.waveform_len,
-					pos as f32,
+					snap.cursor.clone(),
+					snap.duration_frames,
 					snap.bpm,
-					44100,
+					snap.sample_rate,
 					state.zoom_level,
+					snap.is_playing,
 					&state.overview_cache,
 				))
 				.width(Length::Fill)
@@ -662,17 +662,17 @@ impl App {
 					.width(Length::Fill)
 					.height(Length::Fill),
 				);
-				let wipe = wipe.map(|_| Message::Tick(std::time::Instant::now()));
+				let wipe = wipe.map(|()| Message::Noop);
 				let deck_container = container(deck_content).width(Length::Fill).height(Length::Fill);
 				stack![deck_container, wipe].into()
 			} else {
 				deck_content
 			};
 
-			let rotation = pos as f32 * std::f32::consts::PI * 20.0;
 			let disc: Element<Message> = Element::from(
 				Canvas::new(RotatingDisc::new(
-					rotation,
+					snap.cursor.clone(),
+					snap.duration_frames,
 					state.bpm_display_prev,
 					state.bpm_display,
 					state.bpm_anim,
@@ -682,7 +682,7 @@ impl App {
 				.width(Length::Fixed(160.0))
 				.height(Length::Fixed(160.0)),
 			)
-			.map(|_| Message::Tick(std::time::Instant::now()));
+			.map(|()| Message::Noop);
 
 			(waveform, deck_final, disc)
 		};
@@ -744,25 +744,14 @@ impl App {
 			.width(Length::Fill)
 			.height(Length::Fixed(120.0)),
 		)
-		.map(|_: ()| Message::Tick(std::time::Instant::now()));
+		.map(|()| Message::Noop);
 
 		// --- Layout ---
 		let controls_row = row![deck_a_final, mixer_view, deck_b_final].padding(20).spacing(20);
 
-		let main_ui = column![
-			row![
-				text(format!("{:.0} Hz", self.fps))
-					.size(12)
-					.color(Color::from_rgb8(140, 140, 140)),
-			]
-			.padding([0, 8]),
-			waveform_a,
-			waveform_b,
-			controls_row,
-			spectrum
-		]
-		.spacing(10)
-		.height(Length::Fill);
+		let main_ui = column![waveform_a, waveform_b, controls_row, spectrum]
+			.spacing(10)
+			.height(Length::Fill);
 
 		let browser = browser::view(BrowserView {
 			tracks: &self.library.tracks,
@@ -872,7 +861,9 @@ enum ScanInternal {
 // --- Deck View ---
 
 struct DeckSnap {
-	pos: f64,
+	cursor: std::sync::Arc<std::sync::atomic::AtomicU64>,
+	duration_frames: f64,
+	sample_rate: u32,
 	bpm: f32,
 	beat_offset: f32,
 	is_playing: bool,
