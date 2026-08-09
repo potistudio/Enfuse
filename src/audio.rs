@@ -554,11 +554,12 @@ pub fn dummy_scroll_enabled() -> bool {
 	*ON.get_or_init(|| std::env::var_os("ENFUSE_DUMMY_SCROLL").is_some())
 }
 
-/// Synthetic stereo deck for dummy scroll (2 minutes, 120 BPM grid markers in the wave).
+/// Synthetic stereo deck for dummy scroll (2 minutes + 120 BPM beat grid).
 pub fn make_dummy_scroll_data() -> DeckData {
 	let sample_rate = 44100u32;
 	let channels = 2u16;
 	let seconds = 120.0f64;
+	let bpm = 120.0f32;
 	let total_frames = (sample_rate as f64 * seconds) as usize;
 	let stride = analysis::WAVEFORM_STRIDE;
 	let frames_per_point = (stride / channels.max(1) as usize).max(1);
@@ -585,7 +586,7 @@ pub fn make_dummy_scroll_data() -> DeckData {
 		channels,
 		sample_rate,
 		duration: Duration::from_secs_f64(seconds),
-		bpm: 0.0,
+		bpm,
 		beat_offset: 0.0,
 		path: PathBuf::from("dummy-scroll"),
 	}
