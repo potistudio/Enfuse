@@ -94,7 +94,7 @@ pub(super) struct App {
 	scan_count: usize,
 
 	last_tick: Option<std::time::Instant>,
-	spectrum_tick: u32,
+	last_spectrum: Option<std::time::Instant>,
 }
 
 impl Default for App {
@@ -114,7 +114,7 @@ impl Default for App {
 			scanning_roots: None,
 			scan_count: 0,
 			last_tick: None,
-			spectrum_tick: 0,
+			last_spectrum: None,
 		}
 	}
 }
@@ -252,9 +252,13 @@ impl App {
 				};
 				self.last_tick = Some(now);
 				self.tick_wipe(dt);
-				// Spectrum FFT is heavier than playhead draw — ~20Hz is enough.
-				self.spectrum_tick = self.spectrum_tick.wrapping_add(1);
-				if self.spectrum_tick % 6 == 0 {
+				// Spectrum FFT stalls the UI thread — keep it off the vsync hot path.
+				if self
+					.last_spectrum
+					.map(|t| now.duration_since(t).as_secs_f32() >= 0.15)
+					.unwrap_or(true)
+				{
+					self.last_spectrum = Some(now);
 					self.tick_spectrum();
 				}
 				self.tick_bpm_anim(dt);

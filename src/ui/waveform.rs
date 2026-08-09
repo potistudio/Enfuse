@@ -3,7 +3,6 @@ use crate::audio::visual_playhead_frames;
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry};
 use iced::{Color, Point, Rectangle, Size, Theme};
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
@@ -28,8 +27,6 @@ struct Drag {
 #[derive(Default)]
 pub struct WaveformState {
 	drag: Option<Drag>,
-	/// Reused viewport RGBA buffer — never bake the full track.
-	pixels: RefCell<Vec<u8>>,
 }
 
 fn playhead_ratio(
@@ -185,7 +182,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 	fn draw(
 		&self,
-		state: &Self::State,
+		_state: &Self::State,
 		renderer: &iced::Renderer,
 		_theme: &Theme,
 		bounds: Rectangle,
@@ -206,24 +203,10 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let mid_y = height / 2.0;
 			let y_scale = (mid_y - 1.0).max(1.0);
 			let data_step = 1.0 / ppp;
+			let cols = width.ceil().max(1.0) as u32;
 
-			// Bake only the visible viewport. A full-track strip is hundreds of MB and
-			// hitching its blit every frame made scroll speed feel uneven (disc too).
-			let px_w = width.ceil().max(1.0) as u32;
-			let px_h = height.ceil().max(1.0) as u32;
-			let needed = (px_w * px_h * 4) as usize;
-			let mut pixels = state.pixels.borrow_mut();
-			if pixels.len() != needed {
-				pixels.resize(needed, 0);
-			}
-			for px in pixels.chunks_exact_mut(4) {
-				px[0] = 0;
-				px[1] = 0;
-				px[2] = 0;
-				px[3] = 51;
-			}
-
-			for col in 0..px_w {
+			// Per-column rects — no per-frame GPU texture upload (that stalled ~every few 100ms).
+			for col in 0..cols {
 				let index_f = current_index + (col as f64 + 0.5 - center_x as f64) / ppp;
 				if index_f < 0.0 || index_f >= count {
 					continue;
@@ -254,34 +237,14 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 				let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
 				let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
-				let mut y0 = y_top.min(y_bot).floor() as i32;
-				let mut y1 = y_top.max(y_bot).ceil() as i32;
-				if y1 <= y0 {
-					y1 = y0 + 1;
-				}
-				y0 = y0.clamp(0, px_h as i32 - 1);
-				y1 = y1.clamp(y0, px_h as i32 - 1);
-				let ru = (best_color[0] * 255.0).clamp(0.0, 255.0) as u8;
-				let gu = (best_color[1] * 255.0).clamp(0.0, 255.0) as u8;
-				let bu = (best_color[2] * 255.0).clamp(0.0, 255.0) as u8;
-				for py in y0..=y1 {
-					let idx = ((py as u32 * px_w + col) * 4) as usize;
-					pixels[idx] = ru;
-					pixels[idx + 1] = gu;
-					pixels[idx + 2] = bu;
-					pixels[idx + 3] = 255;
-				}
+				let top = y_top.min(y_bot);
+				let h = (y_bot - y_top).abs().max(1.0);
+				frame.fill_rectangle(
+					Point::new(col as f32, top),
+					Size::new(1.0, h),
+					Color::from_rgb(best_color[0], best_color[1], best_color[2]),
+				);
 			}
-
-			let handle = iced::widget::image::Handle::from_rgba(px_w, px_h, pixels.clone());
-			drop(pixels);
-			let img = iced::advanced::image::Image::new(handle)
-				.filter_method(iced::advanced::image::FilterMethod::Nearest)
-				.snap(false);
-			frame.draw_image(
-				Rectangle::new(Point::ORIGIN, Size::new(width, height)),
-				img,
-			);
 
 			frame.fill_rectangle(
 				Point::new(center_x - 1.0, 0.0),

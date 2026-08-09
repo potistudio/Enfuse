@@ -418,11 +418,18 @@ impl Deck {
 
 	/// 現在位置から拍を検出し、新しい拍ならクリック音を再生
 	pub fn tick_metronome(&mut self) {
-		if !self.metronome_enabled || !self.is_playing || self.bpm <= 0.0 {
+		if !self.metronome_enabled || !self.is_playing || self.bpm <= 0.0 || self.sample_rate == 0 {
 			return;
 		}
 
-		let pos_secs = self.get_position().as_secs_f32();
+		let pos_frames = visual_playhead_frames(
+			&self.visual_anchor,
+			&self.visual_anchor_ns,
+			&self.control_speed,
+			self.sample_rate,
+			true,
+		);
+		let pos_secs = (pos_frames / self.sample_rate as f64) as f32;
 		let beat_duration = 60.0 / self.bpm;
 
 		// 現在の拍番号を計算（beat_offsetを考慮）
@@ -442,9 +449,8 @@ impl Deck {
 				.take_duration(Duration::from_millis(40))
 				.amplify(0.5);
 
-			let click_player = Player::connect_new(&self.mixer);
-			click_player.append(click);
-			click_player.detach(); // 自動再生して解放
+			// mixer.add is cheap; Player::connect_new every beat hitch the UI on the beat grid.
+			self.mixer.add(click);
 		}
 	}
 }
