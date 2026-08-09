@@ -44,6 +44,12 @@ fn playhead_ratio(
 		.clamp(0.0, 1.0)
 }
 
+/// Analysis walks interleaved samples by `WAVEFORM_STRIDE`, so each point spans
+/// `stride / channels` audio frames.
+fn frames_per_point(channels: u16) -> f64 {
+	(analysis::WAVEFORM_STRIDE as f64 / channels.max(1) as f64).max(1.0)
+}
+
 pub struct Waveform<'a> {
 	data: &'a [analysis::WaveformPoint],
 	anchor: Arc<AtomicU64>,
@@ -53,6 +59,7 @@ pub struct Waveform<'a> {
 	bpm: f32,
 	beat_offset: f32,
 	sample_rate: u32,
+	channels: u16,
 	zoom: f32,
 	is_playing: bool,
 }
@@ -67,6 +74,7 @@ impl<'a> Waveform<'a> {
 		bpm: f32,
 		beat_offset: f32,
 		sample_rate: u32,
+		channels: u16,
 		zoom: f32,
 		is_playing: bool,
 	) -> Self {
@@ -79,6 +87,7 @@ impl<'a> Waveform<'a> {
 			bpm,
 			beat_offset,
 			sample_rate,
+			channels,
 			zoom,
 			is_playing,
 		}
@@ -98,10 +107,10 @@ impl<'a> Waveform<'a> {
 	fn pixels_per_point(&self) -> f64 {
 		const PIXELS_PER_BAR: f64 = 1.0;
 		let target_beat_width = 128.0 * self.zoom as f64;
-		let samples_per_point = analysis::WAVEFORM_STRIDE as f64;
+		let frames_per_point = frames_per_point(self.channels);
 		let data_step = if self.bpm > 0.0 && self.sample_rate > 0 {
-			let samples_per_beat = (60.0 / self.bpm as f64) * self.sample_rate as f64;
-			let points_per_beat = samples_per_beat / samples_per_point;
+			let frames_per_beat = (60.0 / self.bpm as f64) * self.sample_rate as f64;
+			let points_per_beat = frames_per_beat / frames_per_point;
 			(points_per_beat / target_beat_width) * PIXELS_PER_BAR
 		} else {
 			0.75 / self.zoom as f64
@@ -199,7 +208,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let count = self.data.len() as f64;
 			let current_index = self.pos() * count;
 			let center_x = width / 2.0;
-			let samples_per_point = analysis::WAVEFORM_STRIDE as f64;
+			let frames_per_point = frames_per_point(self.channels);
 			let mid_y = height / 2.0;
 			let y_scale = (mid_y - 1.0).max(1.0);
 			let data_step = 1.0 / ppp;
@@ -253,10 +262,10 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			);
 
 			if self.bpm > 0.0 {
-				let samples_per_beat = (60.0 / self.bpm as f64) * self.sample_rate as f64;
-				let points_per_beat = samples_per_beat / samples_per_point;
+				let frames_per_beat = (60.0 / self.bpm as f64) * self.sample_rate as f64;
+				let points_per_beat = frames_per_beat / frames_per_point;
 				let beat_offset_in_points =
-					self.beat_offset as f64 * self.sample_rate as f64 / samples_per_point;
+					self.beat_offset as f64 * self.sample_rate as f64 / frames_per_point;
 				let visible_points = (width as f64 / 2.0) / ppp + 2.0;
 				let min_index = current_index - visible_points;
 				let max_index = current_index + visible_points;
@@ -291,6 +300,7 @@ pub struct OverviewWaveform<'a> {
 	duration_frames: f64,
 	bpm: f32,
 	sample_rate: u32,
+	channels: u16,
 	zoom: f32,
 	is_playing: bool,
 	cache: &'a Cache,
@@ -341,6 +351,7 @@ impl<'a> OverviewWaveform<'a> {
 		duration_frames: f64,
 		bpm: f32,
 		sample_rate: u32,
+		channels: u16,
 		zoom: f32,
 		is_playing: bool,
 		cache: &'a Cache,
@@ -354,6 +365,7 @@ impl<'a> OverviewWaveform<'a> {
 			duration_frames,
 			bpm,
 			sample_rate,
+			channels,
 			zoom,
 			is_playing,
 			cache,
@@ -487,10 +499,10 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 		let pos = self.pos();
 
 		let target_beat_width = 128.0 * self.zoom;
-		let samples_per_point = analysis::WAVEFORM_STRIDE as f32;
+		let frames_per_point = frames_per_point(self.channels) as f32;
 		let pixels_per_point = if self.bpm > 0.0 && self.sample_rate > 0 {
-			let samples_per_beat = (60.0 / self.bpm) * self.sample_rate as f32;
-			let points_per_beat = samples_per_beat / samples_per_point;
+			let frames_per_beat = (60.0 / self.bpm) * self.sample_rate as f32;
+			let points_per_beat = frames_per_beat / frames_per_point;
 			target_beat_width / points_per_beat
 		} else {
 			self.zoom / 0.75
