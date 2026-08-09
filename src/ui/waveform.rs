@@ -192,47 +192,71 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 			if pixels_per_point > 0.0 {
 				let mid_y = height / 2.0;
-				let cols = width.ceil() as usize;
 
-				for col in 0..cols {
-					let x = col as f32;
-					let index_f = current_index + (x as f64 - center_x as f64) / pixels_per_point;
-					if index_f < 0.0 {
-						continue;
-					}
-					let i0 = index_f as usize;
-					if i0 >= self.data.len() {
-						continue;
-					}
-					let i1 = ((index_f + data_step).ceil() as usize)
-						.min(self.data.len())
-						.max(i0 + 1);
+				if pixels_per_point >= 1.0 {
+					// Zoomed in: place each analysis point at a floating X so the
+					// strip slides continuously instead of jumping one bar at a time.
+					let half_w = width as f64 / 2.0;
+					let i_first = ((current_index - half_w / pixels_per_point).floor() as isize - 1)
+						.max(0) as usize;
+					let i_last = ((current_index + half_w / pixels_per_point).ceil() as usize + 2)
+						.min(self.data.len());
+					// Overlap slightly so float rounding doesn't leave hairline gaps.
+					let bar_w = (pixels_per_point as f32) + 0.75;
 
-					let mut peak = 0.0f32;
-					let mut r = 0.0f32;
-					let mut g = 0.0f32;
-					let mut b = 0.0f32;
-					let mut n = 0.0f32;
-					for p in &self.data[i0..i1] {
-						peak = peak.max(p.amplitude);
-						r += p.color[0];
-						g += p.color[1];
-						b += p.color[2];
-						n += 1.0;
+					for i in i_first..i_last {
+						let p = &self.data[i];
+						let x = center_x + ((i as f64 - current_index) * pixels_per_point) as f32;
+						let amp = (p.amplitude * mid_y).max(0.5);
+						frame.fill_rectangle(
+							Point::new(x, mid_y - amp),
+							Size::new(bar_w, amp * 2.0),
+							Color::from_rgb(p.color[0], p.color[1], p.color[2]),
+						);
 					}
-					if n <= 0.0 {
-						continue;
-					}
-					r /= n;
-					g /= n;
-					b /= n;
+				} else {
+					// Zoomed out: one screen column may cover many points.
+					let cols = width.ceil() as usize;
+					for col in 0..cols {
+						let x = col as f32;
+						let index_f = current_index + (x as f64 - center_x as f64) / pixels_per_point;
+						if index_f < 0.0 {
+							continue;
+						}
+						let i0 = index_f as usize;
+						if i0 >= self.data.len() {
+							continue;
+						}
+						let i1 = ((index_f + data_step).ceil() as usize)
+							.min(self.data.len())
+							.max(i0 + 1);
 
-					let amp = (peak * mid_y).max(0.5);
-					frame.fill_rectangle(
-						Point::new(x, mid_y - amp),
-						Size::new(1.0, amp * 2.0),
-						Color::from_rgb(r, g, b),
-					);
+						let mut peak = 0.0f32;
+						let mut r = 0.0f32;
+						let mut g = 0.0f32;
+						let mut b = 0.0f32;
+						let mut n = 0.0f32;
+						for p in &self.data[i0..i1] {
+							peak = peak.max(p.amplitude);
+							r += p.color[0];
+							g += p.color[1];
+							b += p.color[2];
+							n += 1.0;
+						}
+						if n <= 0.0 {
+							continue;
+						}
+						r /= n;
+						g /= n;
+						b /= n;
+
+						let amp = (peak * mid_y).max(0.5);
+						frame.fill_rectangle(
+							Point::new(x, mid_y - amp),
+							Size::new(1.0, amp * 2.0),
+							Color::from_rgb(r, g, b),
+						);
+					}
 				}
 
 				frame.fill_rectangle(
