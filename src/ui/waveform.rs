@@ -1,10 +1,8 @@
 use crate::analysis;
-use crate::audio::{self, display_playhead_frames};
+use crate::audio::{self, VisualClock};
 use iced::mouse;
-use iced::widget::canvas::{self, Cache, Geometry, Path};
+use iced::widget::canvas::{self, Cache, Geometry};
 use iced::{Color, Point, Rectangle, Size, Theme};
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 const CENTER_LINE_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 1.0);
 const BEAT_GRID_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.3);
@@ -29,14 +27,11 @@ pub struct WaveformState {
 	drag: Option<Drag>,
 }
 
-fn playhead_ratio(
-	display: &AtomicU64,
-	duration_frames: f64,
-) -> f64 {
+fn playhead_ratio(clock: &VisualClock, duration_frames: f64) -> f64 {
 	if duration_frames <= 0.0 {
 		return 0.0;
 	}
-	(display_playhead_frames(display) / duration_frames).clamp(0.0, 1.0)
+	(clock.frames() / duration_frames).clamp(0.0, 1.0)
 }
 
 /// Analysis walks interleaved samples by `WAVEFORM_STRIDE`, so each point spans
@@ -61,10 +56,9 @@ fn pixels_per_point(channels: u16, sample_rate: u32, zoom: f32) -> f64 {
 
 pub struct Waveform<'a> {
 	data: &'a [analysis::WaveformPoint],
-	display: Arc<AtomicU64>,
+	clock: VisualClock,
 	bpm: f32,
 	beat_offset: f32,
-	sample_rate: u32,
 	channels: u16,
 	zoom: f32,
 	is_playing: bool,
@@ -73,20 +67,18 @@ pub struct Waveform<'a> {
 impl<'a> Waveform<'a> {
 	pub fn new(
 		data: &'a [analysis::WaveformPoint],
-		display: Arc<AtomicU64>,
+		clock: VisualClock,
 		bpm: f32,
 		beat_offset: f32,
-		sample_rate: u32,
 		channels: u16,
 		zoom: f32,
 		is_playing: bool,
 	) -> Self {
 		Self {
 			data,
-			display,
+			clock,
 			bpm,
 			beat_offset,
-			sample_rate,
 			channels,
 			zoom,
 			is_playing,
@@ -95,7 +87,7 @@ impl<'a> Waveform<'a> {
 
 	fn playhead_index(&self) -> f64 {
 		let fpp = frames_per_point(self.channels);
-		let mut idx = display_playhead_frames(&self.display) / fpp;
+		let mut idx = self.clock.frames() / fpp;
 		if audio::dummy_scroll_enabled() && !self.data.is_empty() {
 			idx %= self.data.len() as f64;
 		}
@@ -103,7 +95,7 @@ impl<'a> Waveform<'a> {
 	}
 
 	fn pixels_per_point(&self) -> f64 {
-		pixels_per_point(self.channels, self.sample_rate, self.zoom)
+		pixels_per_point(self.channels, self.clock.sample_rate, self.zoom)
 	}
 }
 
@@ -215,13 +207,9 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					);
 				}
 			} else {
-				// Zoomed out: aggregate columns, then fill as short path ribbons
-				// (far fewer GPU submissions than 1 rect/column — avoids frame spikes).
+				// Zoomed out: one rectangle per column (no Lyon path tessellation).
 				let data_step = 1.0 / ppp;
 				let cols = width.ceil().max(1.0) as u32;
-				let mut tops = Vec::with_capacity(cols as usize);
-				let mut bots = Vec::with_capacity(cols as usize);
-				let mut colors = Vec::with_capacity(cols as usize);
 				for col in 0..cols {
 					let index_center = current_index + (col as f64 + 0.5 - center_x as f64) / ppp;
 					let i0 = (index_center - data_step * 0.5).floor().max(0.0) as usize;
@@ -231,9 +219,6 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 						.max(i0 as f64 + 1.0) as usize;
 					let i1 = i1.min(self.data.len());
 					if i0 >= i1 {
-						tops.push(mid_y);
-						bots.push(mid_y);
-						colors.push([0.3f32, 0.3, 0.3]);
 						continue;
 					}
 
@@ -253,49 +238,13 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 					let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
 					let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
-					tops.push(y_top.min(y_bot));
-					bots.push(y_top.max(y_bot).max(y_top.min(y_bot) + 1.0));
-					colors.push(best_color);
-				}
-
-				const CHUNK: usize = 8;
-				let mut c0 = 0usize;
-				while c0 < cols as usize {
-					let mut c1 = (c0 + 1).min(cols as usize);
-					while c1 < cols as usize && c1 - c0 < CHUNK {
-						let a = colors[c1 - 1];
-						let b = colors[c1];
-						let d = (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
-						if d > 0.35 {
-							break;
-						}
-						c1 += 1;
-					}
-					let mut cr = 0.0f32;
-					let mut cg = 0.0f32;
-					let mut cb = 0.0f32;
-					let n = (c1 - c0) as f32;
-					for c in &colors[c0..c1] {
-						cr += c[0];
-						cg += c[1];
-						cb += c[2];
-					}
-					let path = Path::new(|b| {
-						b.move_to(Point::new(c0 as f32, tops[c0]));
-						for i in c0..c1 {
-							b.line_to(Point::new(i as f32 + 1.0, tops[i]));
-						}
-						for i in (c0..c1).rev() {
-							b.line_to(Point::new(i as f32 + 1.0, bots[i]));
-						}
-						b.line_to(Point::new(c0 as f32, bots[c0]));
-						b.close();
-					});
-					frame.fill(
-						&path,
-						Color::from_rgb(cr / n, cg / n, cb / n),
+					let top = y_top.min(y_bot);
+					let h = (y_bot - y_top).abs().max(1.0);
+					frame.fill_rectangle(
+						Point::new(col as f32, top),
+						Size::new(1.0, h),
+						Color::from_rgb(best_color[0], best_color[1], best_color[2]),
 					);
-					c0 = c1;
 				}
 			}
 
@@ -306,10 +255,10 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			);
 
 			if self.bpm > 0.0 {
-				let frames_per_beat = (60.0 / self.bpm as f64) * self.sample_rate as f64;
+				let frames_per_beat = (60.0 / self.bpm as f64) * self.clock.sample_rate as f64;
 				let points_per_beat = frames_per_beat / frames_per_point;
 				let beat_offset_in_points =
-					self.beat_offset as f64 * self.sample_rate as f64 / frames_per_point;
+					self.beat_offset as f64 * self.clock.sample_rate as f64 / frames_per_point;
 				let visible_points = (width as f64 / 2.0) / ppp + 2.0;
 				let min_index = current_index - visible_points;
 				let max_index = current_index + visible_points;
@@ -338,9 +287,8 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 pub struct OverviewWaveform<'a> {
 	data: &'a [analysis::WaveformPoint],
 	full_len: usize,
-	display: Arc<AtomicU64>,
+	clock: VisualClock,
 	duration_frames: f64,
-	sample_rate: u32,
 	channels: u16,
 	zoom: f32,
 	is_playing: bool,
@@ -386,9 +334,8 @@ impl<'a> OverviewWaveform<'a> {
 	pub fn new(
 		data: &'a [analysis::WaveformPoint],
 		full_len: usize,
-		display: Arc<AtomicU64>,
+		clock: VisualClock,
 		duration_frames: f64,
-		sample_rate: u32,
 		channels: u16,
 		zoom: f32,
 		is_playing: bool,
@@ -397,9 +344,8 @@ impl<'a> OverviewWaveform<'a> {
 		Self {
 			data,
 			full_len,
-			display,
+			clock,
 			duration_frames,
-			sample_rate,
 			channels,
 			zoom,
 			is_playing,
@@ -408,7 +354,7 @@ impl<'a> OverviewWaveform<'a> {
 	}
 
 	fn pos(&self) -> f32 {
-		playhead_ratio(&self.display, self.duration_frames) as f32
+		playhead_ratio(&self.clock, self.duration_frames) as f32
 	}
 
 	fn seek_at(bounds: Rectangle, cursor: mouse::Cursor) -> Option<f32> {
@@ -435,6 +381,9 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 		cursor: mouse::Cursor,
 	) -> Option<canvas::Action<WaveformOutput>> {
 		match event {
+			canvas::Event::Window(iced::window::Event::RedrawRequested(_)) if self.is_playing => {
+				return Some(canvas::Action::request_redraw());
+			}
 			canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
 				let pos = Self::seek_at(bounds, cursor)?;
 				*state = OverviewState::Dragging;
@@ -527,7 +476,7 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 		let pos = self.pos();
 
 		let pixels_per_point =
-			pixels_per_point(self.channels, self.sample_rate, self.zoom) as f32;
+			pixels_per_point(self.channels, self.clock.sample_rate, self.zoom) as f32;
 		if pixels_per_point > 0.0 {
 			let visible_points = width / pixels_per_point;
 			let visible_frac = (visible_points / full_len).clamp(0.0, 1.0);

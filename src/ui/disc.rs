@@ -1,16 +1,14 @@
-use crate::audio::display_playhead_frames;
+use crate::audio::VisualClock;
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry, Path};
 use iced::{Color, Point, Rectangle, Theme};
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 /// 回転ディスクの描画色
 const DISC_COLOR: Color = Color::from_rgba(0.918, 0.918, 0.918, 1.0);
 const LABEL_COLOR: Color = Color::from_rgba(0.3, 0.3, 0.3, 1.0);
 
 pub struct RotatingDisc<'a> {
-	display: Arc<AtomicU64>,
+	clock: VisualClock,
 	duration_frames: f64,
 	bpm_prev: f32,
 	bpm: f32,
@@ -21,7 +19,7 @@ pub struct RotatingDisc<'a> {
 
 impl<'a> RotatingDisc<'a> {
 	pub fn new(
-		display: Arc<AtomicU64>,
+		clock: VisualClock,
 		duration_frames: f64,
 		bpm_prev: f32,
 		bpm: f32,
@@ -30,7 +28,7 @@ impl<'a> RotatingDisc<'a> {
 		cache: &'a Cache,
 	) -> Self {
 		Self {
-			display,
+			clock,
 			duration_frames,
 			bpm_prev,
 			bpm,
@@ -44,7 +42,7 @@ impl<'a> RotatingDisc<'a> {
 		if self.duration_frames <= 0.0 {
 			return 0.0;
 		}
-		let pos = display_playhead_frames(&self.display) / self.duration_frames;
+		let pos = self.clock.frames() / self.duration_frames;
 		(pos.clamp(0.0, 1.0) as f32) * std::f32::consts::PI * 20.0
 	}
 }

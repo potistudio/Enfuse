@@ -605,6 +605,30 @@ pub fn display_playhead_frames(display: &AtomicU64) -> f64 {
 	u64_to_f64(display.load(Ordering::Relaxed))
 }
 
+/// Wall-clock playhead shared by waveform / disc / overview draws.
+/// Reading this in `canvas` draw (with `request_redraw`) keeps scroll smooth
+/// without a per-frame `Tick` that rebuilds the whole iced view tree.
+#[derive(Clone)]
+pub struct VisualClock {
+	pub anchor: Arc<AtomicU64>,
+	pub anchor_ns: Arc<AtomicU64>,
+	pub speed: Arc<AtomicU32>,
+	pub sample_rate: u32,
+	pub playing: bool,
+}
+
+impl VisualClock {
+	pub fn frames(&self) -> f64 {
+		visual_playhead_frames(
+			&self.anchor,
+			&self.anchor_ns,
+			&self.speed,
+			self.sample_rate,
+			self.playing || dummy_scroll_enabled(),
+		)
+	}
+}
+
 /// Playhead for drawing / metronome: generation position minus device output latency
 /// so the center line matches what is coming out of the speakers (zoom amplifies this).
 pub fn visual_playhead_frames(
@@ -909,18 +933,11 @@ impl Iterator for ScratchSource {
 	type Item = f32;
 
 	fn next(&mut self) -> Option<Self::Item> {
-		// Do not reseat the visual clock every device buffer. Soft/hard reanchors
-		// from the audio thread modulate extrapolated scroll speed and read as
-		// ~BPM-scale 緩急. The UI keeps a wall-clock visual from the last
-		// play/seek/speed reanchor; only recover after a clear underrun gap.
+		// Do not reseat the visual clock from the audio thread. Wall-clock
+		// extrapolation from the last play/seek/speed reanchor stays smooth;
+		// per-buffer reseats were the ~BPM-scale scroll hitch.
 		if self.channel_cursor == 0 {
-			let now = mono_ns();
-			if self.last_next_ns != 0 && now.saturating_sub(self.last_next_ns) > 50_000_000 {
-				self.visual_anchor
-					.store(self.cursor.load(Ordering::Relaxed), Ordering::Relaxed);
-				self.visual_anchor_ns.store(now, Ordering::Relaxed);
-			}
-			self.last_next_ns = now;
+			self.last_next_ns = mono_ns();
 		}
 
 		let pos_bits = self.cursor.load(Ordering::Relaxed);

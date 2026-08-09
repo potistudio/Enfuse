@@ -90,8 +90,6 @@ pub(super) struct App {
 	frame_dt_n: u32,
 	frame_dt_max: f32,
 	frame_log_at: Option<std::time::Instant>,
-	/// Bumped every dummy tick so iced always invalidates the view.
-	dummy_gen: u64,
 }
 
 impl Default for App {
@@ -114,12 +112,11 @@ impl Default for App {
 			frame_dt_n: 0,
 			frame_dt_max: 0.0,
 			frame_log_at: None,
-			dummy_gen: 0,
 		};
 
 		if audio::dummy_scroll_enabled() {
 			eprintln!(
-				"[enfuse] ENFUSE_DUMMY_SCROLL: VSync frames + wall-clock playhead + waveform-only UI."
+				"[enfuse] ENFUSE_DUMMY_SCROLL: canvas redraw + wall-clock (no Tick view rebuild)."
 			);
 			let data = audio::make_dummy_scroll_data();
 			app.decks[0].overview_waveform = build_overview(&data.waveform);
@@ -235,20 +232,22 @@ impl App {
 			})
 			.collect();
 
-		let is_playing = self
-			.audio_engine
-			.decks
-			.iter()
-			.any(|deck| deck.lock().unwrap().is_playing)
-			|| audio::dummy_scroll_enabled();
 		let wipe_active = self.decks.iter().any(|state| state.wipe_animating);
 		let bpm_anim_active = self.decks.iter().any(|state| state.bpm_anim < 1.0);
+		let metronome_active = self.audio_engine.decks.iter().any(|deck| {
+			let d = deck.lock().unwrap();
+			d.metronome_enabled && d.is_playing
+		});
 
-		// Dummy and playback both use VSync-aligned frames. A fixed 16ms timer
-		// phase-drifts against the display and reads as scroll 緩急 even when
-		// Tick dt is steady.
-		let time_sub = if is_playing || wipe_active || bpm_anim_active {
+		// While only the playhead moves, canvases self-animate via request_redraw
+		// (wall-clock read in draw). window::frames() Tick rebuilds the whole
+		// view tree every refresh and was the real-playback scroll hitch.
+		let time_sub = if wipe_active || bpm_anim_active {
 			iced::window::frames().map(Message::Tick)
+		} else if metronome_active {
+			iced::time::every(std::time::Duration::from_millis(50)).map(|_| {
+				Message::Tick(std::time::Instant::now())
+			})
 		} else {
 			Subscription::none()
 		};
@@ -275,37 +274,29 @@ impl App {
 				};
 				let dt = raw_dt.clamp(0.0, 0.1);
 				self.last_tick = Some(now);
-				if audio::dummy_scroll_enabled() {
-					self.dummy_gen = self.dummy_gen.wrapping_add(1);
-					let log = std::env::var_os("ENFUSE_FRAME_LOG").is_some();
-					if log {
-						let dt_ms = raw_dt * 1000.0;
-						self.frame_dt_sum += dt_ms.min(200.0);
-						self.frame_dt_n += 1;
-						self.frame_dt_max = self.frame_dt_max.max(dt_ms);
-						if dt_ms > 28.0 {
-							eprintln!("[enfuse] FRAME SPIKE {dt_ms:.1}ms");
-						}
-						let should_log = self
-							.frame_log_at
-							.map(|t| now.duration_since(t).as_secs_f32() >= 1.0)
-							.unwrap_or(true);
-						if should_log && self.frame_dt_n > 0 {
-							let avg = self.frame_dt_sum / self.frame_dt_n as f32;
-							eprintln!(
-								"[enfuse] frame dt: avg={avg:.2}ms max={:.2}ms n={}",
-								self.frame_dt_max, self.frame_dt_n
-							);
-							self.frame_dt_sum = 0.0;
-							self.frame_dt_n = 0;
-							self.frame_dt_max = 0.0;
-							self.frame_log_at = Some(now);
-						}
+				if std::env::var_os("ENFUSE_FRAME_LOG").is_some() {
+					let dt_ms = raw_dt * 1000.0;
+					self.frame_dt_sum += dt_ms.min(200.0);
+					self.frame_dt_n += 1;
+					self.frame_dt_max = self.frame_dt_max.max(dt_ms);
+					if dt_ms > 28.0 {
+						eprintln!("[enfuse] FRAME SPIKE {dt_ms:.1}ms");
 					}
-					for deck in &self.audio_engine.decks {
-						deck.lock().unwrap().tick_display_playhead(dt);
+					let should_log = self
+						.frame_log_at
+						.map(|t| now.duration_since(t).as_secs_f32() >= 1.0)
+						.unwrap_or(true);
+					if should_log && self.frame_dt_n > 0 {
+						let avg = self.frame_dt_sum / self.frame_dt_n as f32;
+						eprintln!(
+							"[enfuse] frame dt: avg={avg:.2}ms max={:.2}ms n={}",
+							self.frame_dt_max, self.frame_dt_n
+						);
+						self.frame_dt_sum = 0.0;
+						self.frame_dt_n = 0;
+						self.frame_dt_max = 0.0;
+						self.frame_log_at = Some(now);
 					}
-					return Task::none();
 				}
 				self.tick_wipe(dt);
 				self.tick_bpm_anim(dt);
@@ -599,52 +590,25 @@ impl App {
 			.map(|d| {
 				let deck = d.lock().unwrap();
 				let duration_frames = deck.duration.as_secs_f64() * deck.sample_rate as f64;
+				let playing = deck.is_playing || audio::dummy_scroll_enabled();
 				DeckSnap {
-					display: deck.display_playhead.clone(),
+					clock: audio::VisualClock {
+						anchor: deck.visual_anchor.clone(),
+						anchor_ns: deck.visual_anchor_ns.clone(),
+						speed: deck.control_speed.clone(),
+						sample_rate: deck.sample_rate,
+						playing,
+					},
 					duration_frames,
-					sample_rate: deck.sample_rate,
-					channels: deck.channels,
 					bpm: deck.bpm,
 					beat_offset: deck.beat_offset,
-					is_playing: deck.is_playing || audio::dummy_scroll_enabled(),
+					channels: deck.channels,
+					is_playing: playing,
 					user_speed: deck.user_speed,
 					metronome_enabled: deck.metronome_enabled,
 				}
 			})
 			.collect();
-
-		// Dummy: waveform only (still the real wave draw), no browser/mixer/disc.
-		if audio::dummy_scroll_enabled() {
-			let snap = &snaps[0];
-			let state = &self.decks[0];
-			let _ = self.dummy_gen; // ensure view depends on tick counter
-			let waveform: Element<WaveformOutput> = Element::from(
-				Canvas::new(Waveform::new(
-					&state.waveform,
-					snap.display.clone(),
-					snap.bpm,
-					snap.beat_offset,
-					snap.sample_rate,
-					snap.channels,
-					state.zoom_level,
-					true,
-				))
-				.width(Length::Fill)
-				.height(Length::Fixed(120.0)),
-			);
-			return column![
-				text(format!("dummy scroll gen={}", self.dummy_gen))
-					.size(12)
-					.color(Color::from_rgb8(140, 140, 140)),
-				waveform.map(|out| match out {
-					WaveformOutput::Zoom(z) => Message::DeckZoom(0, z),
-					_ => Message::Noop,
-				})
-			]
-			.spacing(8)
-			.padding(16)
-			.into();
-		}
 
 		let build_deck = |id: usize| -> (Element<'_, Message>, Element<'_, Message>, Element<'_, Message>) {
 			let snap = &snaps[id];
@@ -653,10 +617,9 @@ impl App {
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
 					&state.waveform,
-					snap.display.clone(),
+					snap.clock.clone(),
 					snap.bpm,
 					snap.beat_offset,
-					snap.sample_rate,
 					snap.channels,
 					state.zoom_level,
 					snap.is_playing,
@@ -676,9 +639,8 @@ impl App {
 				Canvas::new(OverviewWaveform::new(
 					&state.overview_waveform,
 					state.waveform.len(),
-					snap.display.clone(),
+					snap.clock.clone(),
 					snap.duration_frames,
-					snap.sample_rate,
 					snap.channels,
 					state.zoom_level,
 					snap.is_playing,
@@ -715,7 +677,7 @@ impl App {
 
 			let disc: Element<Message> = Element::from(
 				Canvas::new(RotatingDisc::new(
-					snap.display.clone(),
+					snap.clock.clone(),
 					snap.duration_frames,
 					state.bpm_display_prev,
 					state.bpm_display,
@@ -895,9 +857,8 @@ enum ScanInternal {
 // --- Deck View ---
 
 struct DeckSnap {
-	display: std::sync::Arc<std::sync::atomic::AtomicU64>,
+	clock: audio::VisualClock,
 	duration_frames: f64,
-	sample_rate: u32,
 	channels: u16,
 	bpm: f32,
 	beat_offset: f32,
