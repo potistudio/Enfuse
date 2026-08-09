@@ -246,12 +246,19 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let center_x = width / 2.0;
 			let samples_per_point = analysis::WAVEFORM_STRIDE as f64;
 			let mid_y = height / 2.0;
+			// Snap waveform scroll to whole screen pixels. Subpixel playhead motion
+			// otherwise remaps Nearest texels / aggregate windows every frame and
+			// looks like a few samples flickering in place.
+			let scroll_px = current_index * ppp;
+			let scroll_px_q = scroll_px.floor();
+			let current_index_q = scroll_px_q / ppp;
 
 			if ppp >= 1.0 {
-				// Zoomed in: 1px/point strip, Nearest only upscales — scrolls smoothly.
+				// Zoomed in: 1px/point strip, Nearest only upscales. Integer X keeps
+				// the screen→texel map stable between pixel steps.
 				if let Some(handle) = self.strip {
 					let track_px = (count * ppp) as f32;
-					let x = center_x - (current_index * ppp) as f32;
+					let x = center_x - scroll_px_q as f32;
 					let img = iced::advanced::image::Image::new(handle.clone())
 						.filter_method(iced::advanced::image::FilterMethod::Nearest)
 						.snap(false);
@@ -261,24 +268,24 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					);
 				}
 			} else {
-				// Zoomed out: Nearest-downsampling a strip remaps columns to sparse
-				// texels as the playhead moves, so bars shimmer. Peak-aggregate instead.
-				let data_step = 1.0 / ppp;
+				// Zoomed out: peak-aggregate per screen column in snapped pixel space
+				// so a column's sample set only changes when scroll advances ≥1px.
 				let cols = width.ceil() as usize;
 				let y_scale = (mid_y - 1.0).max(1.0);
 				for col in 0..cols {
-					let x = col as f32;
-					let index_f = current_index + (x as f64 - center_x as f64) / ppp;
-					if index_f < 0.0 {
+					let wf_x0 = scroll_px_q + col as f64 - center_x as f64;
+					let wf_x1 = wf_x0 + 1.0;
+					let i0f = wf_x0 / ppp;
+					let i1f = wf_x1 / ppp;
+					if i1f <= 0.0 || i0f >= count {
 						continue;
 					}
-					let i0 = index_f as usize;
-					if i0 >= self.data.len() {
+					let i0 = i0f.floor().max(0.0) as usize;
+					let i1 = i1f.ceil().min(count).max(i0 as f64 + 1.0) as usize;
+					let i1 = i1.min(self.data.len());
+					if i0 >= i1 {
 						continue;
 					}
-					let i1 = ((index_f + data_step).ceil() as usize)
-						.min(self.data.len())
-						.max(i0 + 1);
 
 					let mut lo = f32::INFINITY;
 					let mut hi = f32::NEG_INFINITY;
@@ -306,7 +313,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					let top = y_top.min(y_bot);
 					let h = (y_bot - y_top).abs().max(1.0);
 					frame.fill_rectangle(
-						Point::new(x, top),
+						Point::new(col as f32, top),
 						Size::new(1.0, h),
 						Color::from_rgb(r, g, b),
 					);
@@ -325,14 +332,15 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 				let beat_offset_in_points =
 					self.beat_offset as f64 * self.sample_rate as f64 / samples_per_point;
 				let visible_points = (width as f64 / 2.0) / ppp + 2.0;
-				let min_index = current_index - visible_points;
-				let max_index = current_index + visible_points;
+				// Lock beat grid to the same snapped scroll as the waveform.
+				let min_index = current_index_q - visible_points;
+				let max_index = current_index_q + visible_points;
 				let start_beat = ((min_index - beat_offset_in_points) / points_per_beat).ceil() as i32;
 				let end_beat = ((max_index - beat_offset_in_points) / points_per_beat).floor() as i32;
 
 				for beat in start_beat..=end_beat {
 					let beat_index = beat_offset_in_points + beat as f64 * points_per_beat;
-					let x = center_x + ((beat_index - current_index) * ppp) as f32;
+					let x = center_x + ((beat_index - current_index_q) * ppp) as f32;
 					let is_bar = beat.rem_euclid(4) == 0;
 					let (w, color) = if is_bar {
 						(2.0, BAR_GRID_COLOR)
