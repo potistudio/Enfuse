@@ -53,7 +53,8 @@ fn playhead_ratio(
 		.clamp(0.0, 1.0)
 }
 
-/// Each analysis point becomes `bar_w` solid texels so Nearest blit stays ~1:1 and sharp.
+/// Each analysis point becomes `bar_w` solid texels. Callers pass `floor(ppp)` so
+/// Nearest blit only upscales (never downsamples) and stays sharp while scrolling.
 fn rasterize_waveform_strip(
 	data: &[analysis::WaveformPoint],
 	bar_w: u32,
@@ -242,35 +243,85 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let current_index = self.pos() * count;
 			let center_x = width / 2.0;
 			let samples_per_point = 64.0;
+			let mid_y = height / 2.0;
 
-			// Texel width ≈ on-screen bar width → Nearest stays sharp; float X scroll stays continuous.
-			let bar_w = ppp.round().clamp(1.0, 32.0) as u32;
-			let data_ptr = self.data.as_ptr() as usize;
-			{
-				let mut strip = state.strip.borrow_mut();
-				let rebuild = match strip.as_ref() {
-					Some(s) => s.bar_w != bar_w || s.data_ptr != data_ptr,
-					None => true,
-				};
-				if rebuild {
-					*strip = rasterize_waveform_strip(self.data, bar_w).map(|handle| StripCache {
-						bar_w,
-						data_ptr,
-						handle,
-					});
+			if ppp >= 1.0 {
+				// Zoomed in: bake integer-width bars and blit with float X.
+				// floor (not round) so Nearest never downsamples — downscale shimmer
+				// looked like blinking at half-integer zoom ratios.
+				let bar_w = ppp.floor().clamp(1.0, 32.0) as u32;
+				let data_ptr = self.data.as_ptr() as usize;
+				{
+					let mut strip = state.strip.borrow_mut();
+					let rebuild = match strip.as_ref() {
+						Some(s) => s.bar_w != bar_w || s.data_ptr != data_ptr,
+						None => true,
+					};
+					if rebuild {
+						*strip = rasterize_waveform_strip(self.data, bar_w).map(|handle| StripCache {
+							bar_w,
+							data_ptr,
+							handle,
+						});
+					}
 				}
-			}
 
-			if let Some(strip) = state.strip.borrow().as_ref() {
-				let track_px = (count * ppp) as f32;
-				let x = center_x - (current_index * ppp) as f32;
-				let img = iced::advanced::image::Image::new(strip.handle.clone())
-					.filter_method(iced::advanced::image::FilterMethod::Nearest)
-					.snap(false);
-				frame.draw_image(
-					Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
-					img,
-				);
+				if let Some(strip) = state.strip.borrow().as_ref() {
+					let track_px = (count * ppp) as f32;
+					let x = center_x - (current_index * ppp) as f32;
+					let img = iced::advanced::image::Image::new(strip.handle.clone())
+						.filter_method(iced::advanced::image::FilterMethod::Nearest)
+						.snap(false);
+					frame.draw_image(
+						Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
+						img,
+					);
+				}
+			} else {
+				// Zoomed out: Nearest-downsampling a 1px strip blinks as scroll
+				// remaps screen columns to sparse texels. Peak-aggregate instead.
+				let data_step = 1.0 / ppp;
+				let cols = width.ceil() as usize;
+				for col in 0..cols {
+					let x = col as f32;
+					let index_f = current_index + (x as f64 - center_x as f64) / ppp;
+					if index_f < 0.0 {
+						continue;
+					}
+					let i0 = index_f as usize;
+					if i0 >= self.data.len() {
+						continue;
+					}
+					let i1 = ((index_f + data_step).ceil() as usize)
+						.min(self.data.len())
+						.max(i0 + 1);
+
+					let mut peak = 0.0f32;
+					let mut r = 0.0f32;
+					let mut g = 0.0f32;
+					let mut b = 0.0f32;
+					let mut n = 0.0f32;
+					for p in &self.data[i0..i1] {
+						peak = peak.max(p.amplitude);
+						r += p.color[0];
+						g += p.color[1];
+						b += p.color[2];
+						n += 1.0;
+					}
+					if n <= 0.0 {
+						continue;
+					}
+					r /= n;
+					g /= n;
+					b /= n;
+
+					let amp = (peak * mid_y).max(0.5);
+					frame.fill_rectangle(
+						Point::new(x, mid_y - amp),
+						Size::new(1.0, amp * 2.0),
+						Color::from_rgb(r, g, b),
+					);
+				}
 			}
 
 			frame.fill_rectangle(
