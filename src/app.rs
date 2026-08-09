@@ -116,7 +116,7 @@ impl Default for App {
 
 		if audio::dummy_scroll_enabled() {
 			eprintln!(
-				"[enfuse] ENFUSE_DUMMY_SCROLL: slow 48px/s, wide 240px markers (human-perceptible)."
+				"[enfuse] ENFUSE_DUMMY_SCROLL: wall-clock playhead + normal waveform draw."
 			);
 			let data = audio::make_dummy_scroll_data();
 			app.decks[0].overview_waveform = build_overview(&data.waveform);
@@ -603,33 +603,6 @@ impl App {
 				}
 			})
 			.collect();
-
-		// Dummy: one canvas only — strip browser/mixer/disc so they can't pulse the frame loop.
-		if audio::dummy_scroll_enabled() {
-			let snap = &snaps[0];
-			let state = &self.decks[0];
-			let waveform: Element<WaveformOutput> = Element::from(
-				Canvas::new(Waveform::new(
-					&state.waveform,
-					snap.display.clone(),
-					snap.bpm,
-					snap.beat_offset,
-					snap.sample_rate,
-					snap.channels,
-					state.zoom_level,
-					true,
-				))
-				.width(Length::Fill)
-				.height(Length::Fill),
-			);
-			return container(waveform.map(|out| match out {
-				WaveformOutput::Zoom(z) => Message::DeckZoom(0, z),
-				_ => Message::Noop,
-			}))
-			.width(Length::Fill)
-			.height(Length::Fill)
-			.into();
-		}
 
 		let build_deck = |id: usize| -> (Element<'_, Message>, Element<'_, Message>, Element<'_, Message>) {
 			let snap = &snaps[id];
