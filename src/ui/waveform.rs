@@ -42,8 +42,6 @@ fn frames_per_point(channels: u16) -> f64 {
 
 /// Horizontal scale is time-based (not BPM). zoom=1 → this many px per second of audio.
 const PIXELS_PER_SECOND: f64 = 256.0;
-/// Cap primitive count so wide windows don't spike frame time (felt as scroll 緩急).
-const MAX_DRAW_COLS: u32 = 960;
 
 fn pixels_per_point(channels: u16, sample_rate: u32, zoom: f32) -> f64 {
 	if sample_rate == 0 {
@@ -190,51 +188,32 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let y_scale = (mid_y - 1.0).max(1.0);
 
 			if ppp >= 1.0 {
-				// Zoomed in: one bar per point (or stepped bins if the window is very wide).
+				// Zoomed in: one bar per point at continuous X (no column quantization drift).
 				let half = width as f64 * 0.5;
 				let i_first = ((current_index - half / ppp).floor() as i64).max(0) as usize;
 				let i_last = ((current_index + half / ppp).ceil() as usize).min(self.data.len());
-				let n = i_last.saturating_sub(i_first).max(1);
-				let step = ((n as u32 + MAX_DRAW_COLS - 1) / MAX_DRAW_COLS).max(1) as usize;
-				let bar_w = (ppp * step as f64) as f32;
-				let mut i = i_first;
-				while i < i_last {
-					let i1 = (i + step).min(i_last);
-					let mut lo = f32::INFINITY;
-					let mut hi = f32::NEG_INFINITY;
-					let mut best_color = [0.5f32, 0.5, 0.5];
-					let mut best_amp = -1.0f32;
-					for p in &self.data[i..i1] {
-						lo = lo.min(p.min);
-						hi = hi.max(p.max);
-						let amp = p.min.abs().max(p.max.abs());
-						if amp >= best_amp {
-							best_amp = amp;
-							best_color = p.color;
-						}
-					}
-					let mid = (i + i1 - 1) as f64 * 0.5;
-					let x = center_x + ((mid - current_index) * ppp) as f32 - bar_w * 0.5;
-					let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
-					let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+				let bar_w = ppp as f32;
+				for i in i_first..i_last {
+					let p = &self.data[i];
+					let x = center_x + ((i as f64 - current_index) * ppp) as f32;
+					let y_top = (mid_y - p.max.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+					let y_bot = (mid_y - p.min.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
 					let top = y_top.min(y_bot);
 					let h = (y_bot - y_top).abs().max(1.0);
 					frame.fill_rectangle(
 						Point::new(x, top),
 						Size::new(bar_w.max(1.0), h),
-						Color::from_rgb(best_color[0], best_color[1], best_color[2]),
+						Color::from_rgb(p.color[0], p.color[1], p.color[2]),
 					);
-					i = i1;
 				}
 			} else {
-				// Zoomed out: bounded column count (wide windows used to draw 1 rect/px).
-				let cols = (width.ceil().max(1.0) as u32).min(MAX_DRAW_COLS).max(1);
-				let col_w = width / cols as f32;
-				let data_step = (col_w as f64) / ppp;
+				// Zoomed out: one rectangle per pixel column. Keep 1:1 with width so
+				// scroll stays free of column-step aliasing; cost is bounded by the
+				// canvas-only redraw path (no per-frame view rebuild).
+				let data_step = 1.0 / ppp;
+				let cols = width.ceil().max(1.0) as u32;
 				for col in 0..cols {
-					let x = col as f32 * col_w;
-					let index_center =
-						current_index + (x as f64 + col_w as f64 * 0.5 - center_x as f64) / ppp;
+					let index_center = current_index + (col as f64 + 0.5 - center_x as f64) / ppp;
 					let i0 = (index_center - data_step * 0.5).floor().max(0.0) as usize;
 					let i1 = (index_center + data_step * 0.5)
 						.ceil()
@@ -245,16 +224,11 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 						continue;
 					}
 
-					// Subsample very wide bins so aggregation cost stays bounded too.
-					let span = i1 - i0;
-					let stride = ((span as u32 + 64 - 1) / 64).max(1) as usize;
 					let mut lo = f32::INFINITY;
 					let mut hi = f32::NEG_INFINITY;
 					let mut best_color = [0.5f32, 0.5, 0.5];
 					let mut best_amp = -1.0f32;
-					let mut j = i0;
-					while j < i1 {
-						let p = &self.data[j];
+					for p in &self.data[i0..i1] {
 						lo = lo.min(p.min);
 						hi = hi.max(p.max);
 						let amp = p.min.abs().max(p.max.abs());
@@ -262,7 +236,6 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 							best_amp = amp;
 							best_color = p.color;
 						}
-						j += stride;
 					}
 
 					let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
@@ -270,8 +243,8 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					let top = y_top.min(y_bot);
 					let h = (y_bot - y_top).abs().max(1.0);
 					frame.fill_rectangle(
-						Point::new(x, top),
-						Size::new(col_w.max(1.0), h),
+						Point::new(col as f32, top),
+						Size::new(1.0, h),
 						Color::from_rgb(best_color[0], best_color[1], best_color[2]),
 					);
 				}
@@ -454,8 +427,7 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				return;
 			}
 
-			let cols = (width.ceil() as u32).min(MAX_DRAW_COLS).max(1) as usize;
-			let col_w = width / cols as f32;
+			let cols = width.ceil() as usize;
 			let mid_y = height / 2.0;
 			let scale = height * 0.45;
 
@@ -492,8 +464,8 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				let top = y_hi.min(y_lo);
 				let h = (y_hi - y_lo).abs().max(1.0);
 				frame.fill_rectangle(
-					Point::new(col as f32 * col_w, top),
-					Size::new(col_w.max(1.0), h),
+					Point::new(col as f32, top),
+					Size::new(1.0, h),
 					Color::from_rgb(r, g, b),
 				);
 			}
