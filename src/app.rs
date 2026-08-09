@@ -259,15 +259,16 @@ impl App {
 	pub(super) fn update(&mut self, message: Message) -> Task<Message> {
 		match message {
 			Message::Tick(now) => {
-				let dt = if let Some(prev) = self.last_tick {
-					now.duration_since(prev).as_secs_f32().clamp(0.0, 0.1)
+				let raw_dt = if let Some(prev) = self.last_tick {
+					now.duration_since(prev).as_secs_f32()
 				} else {
 					1.0 / 60.0
 				};
+				let dt = raw_dt.clamp(0.0, 0.1);
 				self.last_tick = Some(now);
 				if audio::dummy_scroll_enabled() {
-					let dt_ms = dt * 1000.0;
-					self.frame_dt_sum += dt_ms;
+					let dt_ms = raw_dt * 1000.0;
+					self.frame_dt_sum += dt_ms.min(200.0);
 					self.frame_dt_n += 1;
 					self.frame_dt_max = self.frame_dt_max.max(dt_ms);
 					if dt_ms > 28.0 {
