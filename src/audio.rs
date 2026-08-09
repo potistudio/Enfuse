@@ -475,6 +475,48 @@ pub fn visual_playhead_frames(
 	pos + speed * sample_rate as f64 * dt
 }
 
+/// Reseat the visual playhead at an audio-callback boundary without a sawtooth jump.
+///
+/// Hard-syncing to the sample cursor every buffer makes scroll speed pulse: the UI
+/// extrapolates forward between callbacks, then snaps when the next buffer arrives
+/// early/late. Instead, keep display continuity and only partially correct toward
+/// the real cursor (PLL-style phase lock).
+fn reanchor_visual_soft(
+	visual_anchor: &AtomicU64,
+	visual_anchor_ns: &AtomicU64,
+	cursor_bits: u64,
+	speed_bits: u32,
+	sample_rate: u32,
+	now_ns: u64,
+) {
+	let actual = u64_to_f64(cursor_bits);
+	let prev_ns = visual_anchor_ns.load(Ordering::Relaxed);
+	if prev_ns == 0 || sample_rate == 0 {
+		visual_anchor.store(cursor_bits, Ordering::Relaxed);
+		visual_anchor_ns.store(now_ns, Ordering::Relaxed);
+		return;
+	}
+
+	let speed = u32_to_f32(speed_bits) as f64;
+	let prev_pos = u64_to_f64(visual_anchor.load(Ordering::Relaxed));
+	let dt = (now_ns.saturating_sub(prev_ns) as f64 * 1e-9).min(0.25);
+	let predicted = prev_pos + speed * sample_rate as f64 * dt;
+	let err = actual - predicted;
+
+	// Seek / glitch / pause: snap. Otherwise nudge toward the real cursor.
+	let hard = sample_rate as f64 * 0.05;
+	if err.abs() > hard || speed.abs() < 1e-6 {
+		visual_anchor.store(cursor_bits, Ordering::Relaxed);
+		visual_anchor_ns.store(now_ns, Ordering::Relaxed);
+		return;
+	}
+
+	const BETA: f64 = 0.35;
+	let target = predicted + BETA * err;
+	visual_anchor.store(f64_to_u64(target), Ordering::Relaxed);
+	visual_anchor_ns.store(now_ns, Ordering::Relaxed);
+}
+
 // --- Biquad Implementation ---
 #[derive(Clone, Copy, Debug)]
 enum FilterType {
@@ -760,8 +802,14 @@ impl Iterator for ScratchSource {
 		// New audio callback if next() hasn't been called for ~2ms.
 		if self.last_next_ns == 0 || now.saturating_sub(self.last_next_ns) > 2_000_000 {
 			let pos = self.cursor.load(Ordering::Relaxed);
-			self.visual_anchor.store(pos, Ordering::Relaxed);
-			self.visual_anchor_ns.store(now, Ordering::Relaxed);
+			reanchor_visual_soft(
+				&self.visual_anchor,
+				&self.visual_anchor_ns,
+				pos,
+				self.speed.load(Ordering::Relaxed),
+				self.sample_rate,
+				now,
+			);
 		}
 		self.last_next_ns = now;
 
