@@ -14,7 +14,7 @@ use crate::ui::browser::{self, BrowserView};
 use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
 use crate::ui::spectrum::Spectrum;
-use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput, build_overview};
+use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput, build_overview, rasterize_waveform};
 use crate::ui::wipe::WipeOverlay;
 
 const WIPE_DURATION_SECS: f32 = 0.5;
@@ -26,12 +26,12 @@ struct DeckState {
 	loading: Option<PathBuf>,
 	progress: f32,
 	spectrum_buf: VecDeque<f32>,
-	waveform_cache: Cache,
 	overview_cache: Cache,
-	/// Full waveform for the detail canvas (cloned once on load, not each frame).
-	waveform: Vec<analysis::WaveformPoint>,
-	overview_waveform: Vec<analysis::WaveformPoint>,
+	/// Full waveform length (detail image scroll mapping).
 	waveform_len: usize,
+	/// Pre-rasterized detail waveform (one GPU upload on load).
+	waveform_image: Option<iced::widget::image::Handle>,
+	overview_waveform: Vec<analysis::WaveformPoint>,
 	zoom_level: f32,
 
 	// EQ
@@ -56,11 +56,10 @@ impl Default for DeckState {
 			loading: None,
 			progress: 0.0,
 			spectrum_buf: VecDeque::with_capacity(2048),
-			waveform_cache: Cache::default(),
 			overview_cache: Cache::default(),
-			waveform: Vec::new(),
-			overview_waveform: Vec::new(),
 			waveform_len: 0,
+			waveform_image: None,
+			overview_waveform: Vec::new(),
 			zoom_level: 1.0,
 
 			eq_high: 0.0,
@@ -96,6 +95,10 @@ pub(super) struct App {
 	/// スキャン中は走査対象ルートを保持（Subscription のキーにも使う）
 	scanning_roots: Option<Vec<PathBuf>>,
 	scan_count: usize,
+
+	/// Smoothed UI update rate (from Tick spacing).
+	fps: f32,
+	last_tick: Option<std::time::Instant>,
 }
 
 impl Default for App {
@@ -114,6 +117,8 @@ impl Default for App {
 			browser_scroll_y: 0.0,
 			scanning_roots: None,
 			scan_count: 0,
+			fps: 0.0,
+			last_tick: None,
 		}
 	}
 }
@@ -241,7 +246,19 @@ impl App {
 
 	pub(super) fn update(&mut self, message: Message) -> Task<Message> {
 		match message {
-			Message::Tick(_) => {
+			Message::Tick(now) => {
+				if let Some(prev) = self.last_tick {
+					let dt = now.duration_since(prev).as_secs_f32();
+					if dt > 0.0001 {
+						let inst = 1.0 / dt;
+						self.fps = if self.fps <= 0.0 {
+							inst
+						} else {
+							self.fps * 0.85 + inst * 0.15
+						};
+					}
+				}
+				self.last_tick = Some(now);
 				self.tick_wipe();
 				self.tick_spectrum();
 				self.tick_bpm_anim();
@@ -296,7 +313,7 @@ impl App {
 				self.decks[id].loading = None;
 				match result {
 					Ok(data) => {
-						self.decks[id].waveform = data.waveform.clone();
+						self.decks[id].waveform_image = rasterize_waveform(&data.waveform);
 						self.decks[id].overview_waveform = build_overview(&data.waveform);
 						self.decks[id].waveform_len = data.waveform.len();
 						self.decks[id].overview_cache.clear();
@@ -305,7 +322,7 @@ impl App {
 						deck.play();
 					}
 					Err(e) => {
-						self.decks[id].waveform.clear();
+						self.decks[id].waveform_image = None;
 						self.decks[id].overview_waveform.clear();
 						self.decks[id].waveform_len = 0;
 						self.decks[id].overview_cache.clear();
@@ -500,6 +517,7 @@ impl App {
 			state.bpm_display_prev = state.bpm_display;
 			state.bpm_display = value;
 			state.bpm_anim = 0.0;
+			state.disc_cache.clear();
 		}
 	}
 
@@ -582,13 +600,13 @@ impl App {
 
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
-					&state.waveform,
+					state.waveform_len,
+					state.waveform_image.as_ref(),
 					pos as f32,
 					deck.bpm,
 					deck.beat_offset,
 					44100,
 					state.zoom_level,
-					&state.waveform_cache,
 				))
 				.width(Length::Fill)
 				.height(Length::Fixed(100.0)),
@@ -720,9 +738,20 @@ impl App {
 		// --- Layout ---
 		let controls_row = row![deck_a_final, mixer_view, deck_b_final].padding(20).spacing(20);
 
-		let main_ui = column![waveform_a, waveform_b, controls_row, spectrum]
-			.spacing(10)
-			.height(Length::Fill);
+		let main_ui = column![
+			row![
+				text(format!("{:.0} FPS", self.fps))
+					.size(12)
+					.color(Color::from_rgb8(140, 140, 140)),
+			]
+			.padding([0, 8]),
+			waveform_a,
+			waveform_b,
+			controls_row,
+			spectrum
+		]
+		.spacing(10)
+		.height(Length::Fill);
 
 		let browser = browser::view(BrowserView {
 			tracks: &self.library.tracks,
