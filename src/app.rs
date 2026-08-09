@@ -107,7 +107,7 @@ impl Default for App {
 
 		if audio::dummy_scroll_enabled() {
 			eprintln!(
-				"[enfuse] ENFUSE_DUMMY_SCROLL: wall-clock playhead, smooth wave only (no beat spikes)."
+				"[enfuse] ENFUSE_DUMMY_SCROLL: minimal markers only (no waveform columns)."
 			);
 			let data = audio::make_dummy_scroll_data();
 			app.decks[0].overview_waveform = build_overview(&data.waveform);

@@ -206,6 +206,33 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		let height = bounds.height;
 		let ppp = self.pixels_per_point();
 
+		// Dummy isolation: only a few moving markers — if 緩急 remains, it's the
+		// frame loop / compositor, not waveform column drawing.
+		if audio::dummy_scroll_enabled() {
+			let center_x = width / 2.0;
+			let idx = self.playhead_index();
+			let spacing_px = 64.0f64;
+			let phase = (idx * ppp).rem_euclid(spacing_px);
+			let mut x = center_x - phase as f32;
+			while x > -2.0 {
+				x -= spacing_px as f32;
+			}
+			while x < width + 2.0 {
+				frame.fill_rectangle(
+					Point::new(x, 0.0),
+					Size::new(2.0, height),
+					Color::from_rgba(0.4, 0.85, 1.0, 0.9),
+				);
+				x += spacing_px as f32;
+			}
+			frame.fill_rectangle(
+				Point::new(center_x - 1.0, 0.0),
+				Size::new(2.0, height),
+				CENTER_LINE_COLOR,
+			);
+			return vec![frame.into_geometry()];
+		}
+
 		if !self.data.is_empty() && ppp > 0.0 && width > 0.0 && height > 0.0 {
 			let count = self.data.len() as f64;
 			let current_index = self.playhead_index();
