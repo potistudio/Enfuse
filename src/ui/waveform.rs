@@ -1,5 +1,5 @@
 use crate::analysis;
-use crate::audio::visual_playhead_frames;
+use crate::audio::{self, visual_playhead_frames};
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry};
 use iced::{Color, Point, Rectangle, Size, Theme};
@@ -105,13 +105,18 @@ impl<'a> Waveform<'a> {
 	}
 
 	fn playhead_index(&self) -> f64 {
-		visual_playhead_frames(
+		let fpp = frames_per_point(self.channels);
+		let mut idx = visual_playhead_frames(
 			&self.anchor,
 			&self.anchor_ns,
 			&self.speed,
 			self.sample_rate,
 			self.is_playing,
-		) / frames_per_point(self.channels)
+		) / fpp;
+		if audio::dummy_scroll_enabled() && !self.data.is_empty() {
+			idx %= self.data.len() as f64;
+		}
+		idx
 	}
 
 	fn pixels_per_point(&self) -> f64 {
@@ -130,7 +135,9 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		cursor: mouse::Cursor,
 	) -> Option<canvas::Action<WaveformOutput>> {
 		match event {
-			canvas::Event::Window(iced::window::Event::RedrawRequested(_)) if self.is_playing => {
+			canvas::Event::Window(iced::window::Event::RedrawRequested(_))
+				if self.is_playing || audio::dummy_scroll_enabled() =>
+			{
 				return Some(canvas::Action::request_redraw());
 			}
 			_ => {}

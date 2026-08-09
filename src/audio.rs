@@ -470,6 +470,59 @@ fn mono_ns() -> u64 {
 	START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
+/// `ENFUSE_DUMMY_SCROLL=1` — wall-clock playhead only, no audio callback sync.
+/// Used to isolate waveform scroll smoothness from the audio engine.
+pub fn dummy_scroll_enabled() -> bool {
+	static ON: OnceLock<bool> = OnceLock::new();
+	*ON.get_or_init(|| std::env::var_os("ENFUSE_DUMMY_SCROLL").is_some())
+}
+
+/// Synthetic stereo deck for dummy scroll (2 minutes, 120 BPM grid markers in the wave).
+pub fn make_dummy_scroll_data() -> DeckData {
+	let sample_rate = 44100u32;
+	let channels = 2u16;
+	let seconds = 120.0f64;
+	let total_frames = (sample_rate as f64 * seconds) as usize;
+	let stride = analysis::WAVEFORM_STRIDE;
+	let frames_per_point = (stride / channels.max(1) as usize).max(1);
+	let n_points = total_frames / frames_per_point;
+
+	let mut waveform = Vec::with_capacity(n_points);
+	for i in 0..n_points {
+		let t = i as f64 * frames_per_point as f64 / sample_rate as f64;
+		// Smooth carrier so any scroll 緩急 is not confused with content flicker.
+		let carrier = ((t * 2.0 * std::f64::consts::PI * 3.0).sin() * 0.35) as f32;
+		// Narrow spikes every 0.3s (≈200 BPM) — reference pulse in the wave itself.
+		let phase = t % 0.3;
+		let spike = if phase < 0.02 {
+			((1.0 - phase / 0.02) as f32) * 0.9
+		} else {
+			0.0
+		};
+		let amp = (carrier.abs() + spike).min(1.0);
+		waveform.push(analysis::WaveformPoint {
+			min: -amp,
+			max: amp,
+			color: if spike > 0.1 {
+				[1.0, 0.85, 0.2]
+			} else {
+				[0.35, 0.75, 0.95]
+			},
+		});
+	}
+
+	DeckData {
+		samples: vec![0.0; total_frames * channels as usize],
+		waveform,
+		channels,
+		sample_rate,
+		duration: Duration::from_secs_f64(seconds),
+		bpm: 200.0,
+		beat_offset: 0.0,
+		path: PathBuf::from("dummy-scroll"),
+	}
+}
+
 /// Output-buffer latency in seconds (set once when the sink opens).
 static OUTPUT_LATENCY_SECS_BITS: AtomicU64 = AtomicU64::new(0);
 
@@ -511,6 +564,11 @@ pub fn visual_playhead_frames(
 	sample_rate: u32,
 	is_playing: bool,
 ) -> f64 {
+	if dummy_scroll_enabled() {
+		static START: OnceLock<Instant> = OnceLock::new();
+		let t = START.get_or_init(Instant::now).elapsed().as_secs_f64();
+		return t * sample_rate.max(1) as f64;
+	}
 	let pos = generation_playhead_frames(anchor, anchor_ns, speed, sample_rate, is_playing);
 	if !is_playing || sample_rate == 0 {
 		return pos;

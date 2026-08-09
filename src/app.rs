@@ -91,7 +91,7 @@ impl Default for App {
 	fn default() -> Self {
 		let library = Library::load();
 		let browser_filtered: Vec<usize> = (0..library.tracks.len()).collect();
-		Self {
+		let mut app = Self {
 			audio_engine: AudioEngine::new(),
 			crossfader: 0.0,
 			decks: (0..DECK_COUNT).map(|_| DeckState::default()).collect(),
@@ -103,7 +103,21 @@ impl Default for App {
 			scanning_roots: None,
 			scan_count: 0,
 			last_tick: None,
+		};
+
+		if audio::dummy_scroll_enabled() {
+			eprintln!(
+				"[enfuse] ENFUSE_DUMMY_SCROLL: wall-clock playhead only (no audio sync). Yellow spikes = 200 BPM reference."
+			);
+			let data = audio::make_dummy_scroll_data();
+			app.decks[0].overview_waveform = build_overview(&data.waveform);
+			app.decks[0].waveform = data.waveform.clone();
+			app.decks[0].zoom_level = 1.0;
+			app.decks[0].bpm_display = data.bpm;
+			app.audio_engine.decks[0].lock().unwrap().load_data(data);
 		}
+
+		app
 	}
 }
 
@@ -209,7 +223,8 @@ impl App {
 			.audio_engine
 			.decks
 			.iter()
-			.any(|deck| deck.lock().unwrap().is_playing);
+			.any(|deck| deck.lock().unwrap().is_playing)
+			|| audio::dummy_scroll_enabled();
 		let wipe_active = self.decks.iter().any(|state| state.wipe_animating);
 		let bpm_anim_active = self.decks.iter().any(|state| state.bpm_anim < 1.0);
 
@@ -538,7 +553,7 @@ impl App {
 					channels: deck.channels,
 					bpm: deck.bpm,
 					beat_offset: deck.beat_offset,
-					is_playing: deck.is_playing,
+					is_playing: deck.is_playing || audio::dummy_scroll_enabled(),
 					user_speed: deck.user_speed,
 					metronome_enabled: deck.metronome_enabled,
 				}
