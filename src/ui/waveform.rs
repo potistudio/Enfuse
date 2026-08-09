@@ -335,8 +335,9 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 	) -> Option<canvas::Action<WaveformOutput>> {
 		match event {
 			canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-				*state = OverviewState::Dragging;
+				// 範囲チェックを先に行う（先に Dragging にすると他ボタンの release を奪う）
 				let pos = Self::seek_at(bounds, cursor)?;
+				*state = OverviewState::Dragging;
 				Some(canvas::Action::publish(WaveformOutput::Seek(pos)).and_capture())
 			}
 			canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
@@ -347,12 +348,12 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				Some(canvas::Action::capture())
 			}
 			canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-				if matches!(*state, OverviewState::Dragging) {
-					let pos = Self::seek_at(bounds, cursor)?;
-					Some(canvas::Action::publish(WaveformOutput::Seek(pos)).and_capture())
-				} else {
-					None
+				if !matches!(*state, OverviewState::Dragging) {
+					return None;
 				}
+				// ドラッグ中は範囲外でも最後の位置でシークしない（ボタンへイベントを渡す）
+				let pos = Self::seek_at(bounds, cursor)?;
+				Some(canvas::Action::publish(WaveformOutput::Seek(pos)).and_capture())
 			}
 			_ => None,
 		}
