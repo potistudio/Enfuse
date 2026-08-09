@@ -340,6 +340,9 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				Some(canvas::Action::publish(WaveformOutput::Seek(pos)).and_capture())
 			}
 			canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+				if !matches!(*state, OverviewState::Dragging) {
+					return None;
+				}
 				*state = OverviewState::Idle;
 				Some(canvas::Action::capture())
 			}

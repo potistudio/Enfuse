@@ -110,6 +110,7 @@ pub(super) enum Message {
 	DeckPlay(usize),
 	DeckPause(usize),
 	DeckLoad(usize),
+	DeckLoadPicked(usize, Option<PathBuf>),
 	DeckProgress(usize, f32),
 	DeckLoaded(usize, Result<DeckData, String>),
 	DeckSpeed(usize, f32),
@@ -139,6 +140,7 @@ pub(super) enum Message {
 
 	// Library browser
 	BrowserAddFolder,
+	BrowserFolderPicked(Option<PathBuf>),
 	BrowserRescan,
 	BrowserSearch(String),
 	BrowserSelect(usize),
@@ -247,8 +249,26 @@ impl App {
 				self.audio_engine.decks[id].lock().unwrap().pause();
 			}
 			Message::DeckLoad(id) => {
-				if self.decks[id].loading.is_none() {
-					if let Some(path) = rfd::FileDialog::new().pick_file() {
+				if self.decks[id].loading.is_some() {
+					return Task::none();
+				}
+				return Task::perform(
+					async move {
+						rfd::AsyncFileDialog::new()
+							.add_filter(
+								"Audio",
+								&["mp3", "wav", "flac", "ogg", "m4a", "aiff", "aif"],
+							)
+							.pick_file()
+							.await
+							.map(|f| f.path().to_path_buf())
+					},
+					move |path| Message::DeckLoadPicked(id, path),
+				);
+			}
+			Message::DeckLoadPicked(id, path) => {
+				if let Some(path) = path {
+					if self.decks[id].loading.is_none() {
 						self.decks[id].loading = Some(path);
 						self.decks[id].progress = 0.0;
 					}
@@ -338,12 +358,24 @@ impl App {
 				log::info!("MIDI in: {hex}");
 			}
 			Message::BrowserAddFolder => {
-				if self.scanning_roots.is_none() {
-					if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-						self.library.add_root(folder);
-						self.library.save();
-						self.start_library_scan();
-					}
+				if self.scanning_roots.is_some() {
+					return Task::none();
+				}
+				return Task::perform(
+					async {
+						rfd::AsyncFileDialog::new()
+							.pick_folder()
+							.await
+							.map(|f| f.path().to_path_buf())
+					},
+					Message::BrowserFolderPicked,
+				);
+			}
+			Message::BrowserFolderPicked(folder) => {
+				if let Some(folder) = folder {
+					self.library.add_root(folder);
+					self.library.save();
+					self.start_library_scan();
 				}
 			}
 			Message::BrowserRescan => {
