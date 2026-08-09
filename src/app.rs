@@ -14,7 +14,7 @@ use crate::ui::browser::{self, BrowserView};
 use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
 use crate::ui::spectrum::Spectrum;
-use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput, build_overview};
+use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput};
 use crate::ui::wipe::WipeOverlay;
 
 const WIPE_DURATION_SECS: f32 = 0.5;
@@ -28,8 +28,6 @@ struct DeckState {
 	spectrum_buf: VecDeque<f32>,
 	waveform_cache: Cache,
 	overview_cache: Cache,
-	overview_waveform: Vec<analysis::WaveformPoint>,
-	waveform_len: usize,
 	zoom_level: f32,
 
 	// EQ
@@ -56,8 +54,6 @@ impl Default for DeckState {
 			spectrum_buf: VecDeque::with_capacity(2048),
 			waveform_cache: Cache::default(),
 			overview_cache: Cache::default(),
-			overview_waveform: Vec::new(),
-			waveform_len: 0,
 			zoom_level: 1.0,
 
 			eq_high: 0.0,
@@ -265,15 +261,11 @@ impl App {
 				self.decks[id].loading = None;
 				match result {
 					Ok(data) => {
-						self.decks[id].overview_waveform = build_overview(&data.waveform);
-						self.decks[id].waveform_len = data.waveform.len();
 						let mut deck = self.audio_engine.decks[id].lock().unwrap();
 						deck.load_data(data);
 						deck.play();
 					}
 					Err(e) => {
-						self.decks[id].overview_waveform.clear();
-						self.decks[id].waveform_len = 0;
 						log::error!("Error loading track {}: {}", id, e);
 					}
 				}
@@ -540,12 +532,12 @@ impl App {
 			const OVERVIEW_H: f32 = 28.0;
 			let overview: Element<WaveformOutput> = Element::from(
 				Canvas::new(OverviewWaveform::new(
-					&state.overview_waveform,
-					state.waveform_len,
+					&deck.waveform,
 					pos as f32,
 					deck.bpm,
 					44100,
 					state.zoom_level,
+					0.0, // 同幅 Fill 前提で overview 自身の幅を使う
 					&state.overview_cache,
 				))
 				.width(Length::Fill)
