@@ -1,47 +1,31 @@
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
 use iced::{Color, Element, Length, Theme};
 
 use crate::app::Message;
 use crate::library::Track;
 
 pub const PANEL_HEIGHT: f32 = 200.0;
+const TOOLBAR_HEIGHT: f32 = 40.0;
+/// Fixed row height for virtualization (padding 4+4 + ~13pt text + button chrome).
+pub const ROW_HEIGHT: f32 = 28.0;
+const OVERSCAN: usize = 4;
 
 pub struct BrowserView<'a> {
 	pub tracks: &'a [Track],
+	/// Indices into `tracks` for the current filter (precomputed; not rebuilt every Tick).
+	pub filtered: &'a [usize],
 	pub search: &'a str,
 	pub selected: Option<usize>,
+	pub scroll_y: f32,
 	pub scanning: bool,
 	pub scan_count: usize,
 }
 
 pub fn view(state: BrowserView<'_>) -> Element<'_, Message> {
-	let query = state.search.trim().to_lowercase();
-	let filtered: Vec<(usize, &Track)> = state
-		.tracks
-		.iter()
-		.enumerate()
-		.filter(|(_, t)| {
-			if query.is_empty() {
-				return true;
-			}
-			let file = t
-				.path
-				.file_name()
-				.and_then(|n| n.to_str())
-				.unwrap_or("")
-				.to_lowercase();
-			t.title.to_lowercase().contains(&query)
-				|| t.artist.to_lowercase().contains(&query)
-				|| file.contains(&query)
-		})
-		.map(|(_, t)| t)
-		.enumerate()
-		.collect();
-
-	let display_count = if query.is_empty() {
+	let display_count = if state.search.trim().is_empty() {
 		state.tracks.len()
 	} else {
-		filtered.len()
+		state.filtered.len()
 	};
 
 	let status = if state.scanning {
@@ -73,7 +57,7 @@ pub fn view(state: BrowserView<'_>) -> Element<'_, Message> {
 	.align_y(iced::Alignment::Center)
 	.padding([6, 10]);
 
-	let list: Element<'_, Message> = if filtered.is_empty() {
+	let list: Element<'_, Message> = if state.filtered.is_empty() {
 		container(
 			text(if state.scanning {
 				"Scanning folders…"
@@ -89,14 +73,32 @@ pub fn view(state: BrowserView<'_>) -> Element<'_, Message> {
 		.center_y(Length::Fill)
 		.into()
 	} else {
-		let rows: Vec<Element<'_, Message>> = filtered
-			.iter()
-			.map(|(i, track)| track_row(*i, track, state.selected == Some(*i)))
-			.collect();
+		let total = state.filtered.len();
+		let list_h = (PANEL_HEIGHT - TOOLBAR_HEIGHT).max(ROW_HEIGHT);
+		let first = ((state.scroll_y / ROW_HEIGHT).floor() as usize).min(total.saturating_sub(1));
+		let visible = (list_h / ROW_HEIGHT).ceil() as usize + OVERSCAN;
+		let end = (first + visible).min(total);
 
-		scrollable(column(rows).spacing(1).width(Length::Fill))
+		let top_pad = first as f32 * ROW_HEIGHT;
+		let bottom_pad = (total.saturating_sub(end) as f32) * ROW_HEIGHT;
+
+		let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(end - first + 2);
+		if top_pad > 0.0 {
+			rows.push(Space::new().height(Length::Fixed(top_pad)).into());
+		}
+		for filtered_idx in first..end {
+			let track_idx = state.filtered[filtered_idx];
+			let track = &state.tracks[track_idx];
+			rows.push(track_row(filtered_idx, track, state.selected == Some(filtered_idx)));
+		}
+		if bottom_pad > 0.0 {
+			rows.push(Space::new().height(Length::Fixed(bottom_pad)).into());
+		}
+
+		scrollable(column(rows).spacing(0).width(Length::Fill))
 			.height(Length::Fill)
 			.width(Length::Fill)
+			.on_scroll(|vp| Message::BrowserScroll(vp.absolute_offset().y))
 			.into()
 	};
 
@@ -133,12 +135,14 @@ fn track_row<'a>(index: usize, track: &'a Track, selected: bool) -> Element<'a, 
 			.width(Length::FillPortion(2)),
 	]
 	.spacing(12)
-	.padding([4, 10]);
+	.padding([4, 10])
+	.height(Length::Fixed(ROW_HEIGHT));
 
 	button(content)
 		.on_press(Message::BrowserSelect(index))
 		.style(move |theme, status| row_button_style(theme, status, selected))
 		.width(Length::Fill)
+		.height(Length::Fixed(ROW_HEIGHT))
 		.into()
 }
 

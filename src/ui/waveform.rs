@@ -183,10 +183,13 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 			if pixels_per_point > 0.0 {
 				let mid_y = height / 2.0;
-				let cols = width.ceil() as usize;
+				// 2px bars: halves tessellation cost vs per-pixel columns on wide/retina layouts.
+				const COL_W: f32 = 2.0;
+				let cols = ((width / COL_W).ceil() as usize).max(1);
+				let step = data_step * COL_W;
 
 				for col in 0..cols {
-					let x = col as f32;
+					let x = col as f32 * COL_W;
 					let index_f = current_index + (x - center_x) / pixels_per_point;
 					if index_f < 0.0 {
 						continue;
@@ -195,7 +198,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					if i0 >= self.data.len() {
 						continue;
 					}
-					let i1 = ((index_f + data_step).ceil() as usize)
+					let i1 = ((index_f + step).ceil() as usize)
 						.min(self.data.len())
 						.max(i0 + 1);
 
@@ -221,7 +224,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					let amp = (peak * mid_y).max(0.5);
 					frame.fill_rectangle(
 						Point::new(x, mid_y - amp),
-						Size::new(1.0, amp * 2.0),
+						Size::new(COL_W, amp * 2.0),
 						Color::from_rgb(r, g, b),
 					);
 				}

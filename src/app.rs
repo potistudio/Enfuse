@@ -90,6 +90,9 @@ pub(super) struct App {
 	library: Library,
 	browser_search: String,
 	browser_selected: Option<usize>,
+	/// Indices into `library.tracks` for the current search (rebuilt only on search/library change).
+	browser_filtered: Vec<usize>,
+	browser_scroll_y: f32,
 	/// スキャン中は走査対象ルートを保持（Subscription のキーにも使う）
 	scanning_roots: Option<Vec<PathBuf>>,
 	scan_count: usize,
@@ -97,14 +100,18 @@ pub(super) struct App {
 
 impl Default for App {
 	fn default() -> Self {
+		let library = Library::load();
+		let browser_filtered: Vec<usize> = (0..library.tracks.len()).collect();
 		Self {
 			audio_engine: AudioEngine::new(),
 			crossfader: 0.0,
 			spectrum_display: Vec::new(),
 			decks: (0..DECK_COUNT).map(|_| DeckState::default()).collect(),
-			library: Library::load(),
+			library,
 			browser_search: String::new(),
 			browser_selected: None,
+			browser_filtered,
+			browser_scroll_y: 0.0,
 			scanning_roots: None,
 			scan_count: 0,
 		}
@@ -151,6 +158,7 @@ pub(super) enum Message {
 	BrowserRescan,
 	BrowserSearch(String),
 	BrowserSelect(usize),
+	BrowserScroll(f32),
 	BrowserLoad(usize),
 	LibraryScanProgress(usize),
 	LibraryScanned(Result<Vec<Track>, String>),
@@ -401,19 +409,29 @@ impl App {
 			Message::BrowserSearch(q) => {
 				self.browser_search = q;
 				self.browser_selected = None;
+				self.browser_scroll_y = 0.0;
+				self.recompute_browser_filter();
 			}
 			Message::BrowserSelect(index) => {
 				self.browser_selected = Some(index);
+			}
+			Message::BrowserScroll(y) => {
+				let y = y.max(0.0);
+				if (self.browser_scroll_y - y).abs() < 0.5 {
+					return Task::none();
+				}
+				self.browser_scroll_y = y;
 			}
 			Message::BrowserLoad(deck_id) => {
 				if deck_id >= DECK_COUNT || self.decks[deck_id].loading.is_some() {
 					return Task::none();
 				}
-				let filtered = self.filtered_tracks();
 				if let Some(idx) = self.browser_selected {
-					if let Some(track) = filtered.get(idx) {
-						self.decks[deck_id].loading = Some(track.path.clone());
-						self.decks[deck_id].progress = 0.0;
+					if let Some(&track_idx) = self.browser_filtered.get(idx) {
+						if let Some(track) = self.library.tracks.get(track_idx) {
+							self.decks[deck_id].loading = Some(track.path.clone());
+							self.decks[deck_id].progress = 0.0;
+						}
 					}
 				}
 			}
@@ -427,7 +445,9 @@ impl App {
 						self.library.tracks = tracks;
 						self.library.save();
 						self.browser_selected = None;
+						self.browser_scroll_y = 0.0;
 						self.scan_count = self.library.tracks.len();
+						self.recompute_browser_filter();
 					}
 					Err(e) => {
 						log::error!("Library scan failed: {e}");
@@ -443,15 +463,18 @@ impl App {
 		self.scanning_roots = Some(self.library.roots.clone());
 	}
 
-	fn filtered_tracks(&self) -> Vec<&Track> {
+	fn recompute_browser_filter(&mut self) {
 		let q = self.browser_search.trim().to_lowercase();
-		self.library
+		if q.is_empty() {
+			self.browser_filtered = (0..self.library.tracks.len()).collect();
+			return;
+		}
+		self.browser_filtered = self
+			.library
 			.tracks
 			.iter()
-			.filter(|t| {
-				if q.is_empty() {
-					return true;
-				}
+			.enumerate()
+			.filter(|(_, t)| {
 				let file = t
 					.path
 					.file_name()
@@ -462,7 +485,8 @@ impl App {
 					|| t.artist.to_lowercase().contains(&q)
 					|| file.contains(&q)
 			})
-			.collect()
+			.map(|(i, _)| i)
+			.collect();
 	}
 
 	fn start_wipe(&mut self, id: usize) {
@@ -702,8 +726,10 @@ impl App {
 
 		let browser = browser::view(BrowserView {
 			tracks: &self.library.tracks,
+			filtered: &self.browser_filtered,
 			search: &self.browser_search,
 			selected: self.browser_selected,
+			scroll_y: self.browser_scroll_y,
 			scanning: self.scanning_roots.is_some(),
 			scan_count: self.scan_count,
 		});
