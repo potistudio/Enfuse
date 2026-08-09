@@ -3,7 +3,6 @@ use crate::audio::visual_playhead_frames;
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry};
 use iced::{Color, Point, Rectangle, Size, Theme};
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
@@ -26,16 +25,9 @@ struct Drag {
 	last_time: std::time::Instant,
 }
 
-struct StripCache {
-	bar_w: u32,
-	data_ptr: usize,
-	handle: iced::widget::image::Handle,
-}
-
 #[derive(Default)]
 pub struct WaveformState {
 	drag: Option<Drag>,
-	strip: RefCell<Option<StripCache>>,
 }
 
 fn playhead_ratio(
@@ -53,16 +45,15 @@ fn playhead_ratio(
 		.clamp(0.0, 1.0)
 }
 
-/// Each analysis point becomes `bar_w` solid texels. Callers pass `floor(ppp)` so
-/// Nearest blit only upscales (never downsamples) and stays sharp while scrolling.
-fn rasterize_waveform_strip(
+/// One texel per analysis point. Bake on track load — never on zoom — so wheel
+/// zoom cannot stall the UI or flash a blank frame while a new texture uploads.
+pub fn rasterize_waveform_strip(
 	data: &[analysis::WaveformPoint],
-	bar_w: u32,
 ) -> Option<iced::widget::image::Handle> {
-	if data.is_empty() || bar_w == 0 {
+	if data.is_empty() {
 		return None;
 	}
-	let width = data.len() as u32 * bar_w;
+	let width = data.len() as u32;
 	let height = WAVEFORM_STRIP_HEIGHT;
 	let mid_y = height as f32 / 2.0;
 	let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -71,23 +62,20 @@ fn rasterize_waveform_strip(
 		px[3] = 51;
 	}
 
-	for (i, p) in data.iter().enumerate() {
+	for (x, p) in data.iter().enumerate() {
 		let amp = (p.amplitude * mid_y).max(1.0);
 		let y0 = ((mid_y - amp).floor() as i32).clamp(0, height as i32 - 1) as u32;
 		let y1 = ((mid_y + amp).ceil() as i32).clamp(0, height as i32) as u32;
 		let ru = (p.color[0] * 255.0).clamp(0.0, 255.0) as u8;
 		let gu = (p.color[1] * 255.0).clamp(0.0, 255.0) as u8;
 		let bu = (p.color[2] * 255.0).clamp(0.0, 255.0) as u8;
-		let x0 = i as u32 * bar_w;
-		for dx in 0..bar_w {
-			let x = x0 + dx;
-			for y in y0..y1 {
-				let idx = ((y * width + x) * 4) as usize;
-				pixels[idx] = ru;
-				pixels[idx + 1] = gu;
-				pixels[idx + 2] = bu;
-				pixels[idx + 3] = 255;
-			}
+		let x = x as u32;
+		for y in y0..y1 {
+			let idx = ((y * width + x) * 4) as usize;
+			pixels[idx] = ru;
+			pixels[idx + 1] = gu;
+			pixels[idx + 2] = bu;
+			pixels[idx + 3] = 255;
 		}
 	}
 
@@ -96,6 +84,7 @@ fn rasterize_waveform_strip(
 
 pub struct Waveform<'a> {
 	data: &'a [analysis::WaveformPoint],
+	strip: Option<&'a iced::widget::image::Handle>,
 	anchor: Arc<AtomicU64>,
 	anchor_ns: Arc<AtomicU64>,
 	speed: Arc<AtomicU32>,
@@ -110,6 +99,7 @@ pub struct Waveform<'a> {
 impl<'a> Waveform<'a> {
 	pub fn new(
 		data: &'a [analysis::WaveformPoint],
+		strip: Option<&'a iced::widget::image::Handle>,
 		anchor: Arc<AtomicU64>,
 		anchor_ns: Arc<AtomicU64>,
 		speed: Arc<AtomicU32>,
@@ -122,6 +112,7 @@ impl<'a> Waveform<'a> {
 	) -> Self {
 		Self {
 			data,
+			strip,
 			anchor,
 			anchor_ns,
 			speed,
@@ -225,7 +216,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 	fn draw(
 		&self,
-		state: &Self::State,
+		_state: &Self::State,
 		renderer: &iced::Renderer,
 		_theme: &Theme,
 		bounds: Rectangle,
@@ -243,85 +234,18 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let current_index = self.pos() * count;
 			let center_x = width / 2.0;
 			let samples_per_point = 64.0;
-			let mid_y = height / 2.0;
 
-			if ppp >= 1.0 {
-				// Zoomed in: bake integer-width bars and blit with float X.
-				// floor (not round) so Nearest never downsamples — downscale shimmer
-				// looked like blinking at half-integer zoom ratios.
-				let bar_w = ppp.floor().clamp(1.0, 32.0) as u32;
-				let data_ptr = self.data.as_ptr() as usize;
-				{
-					let mut strip = state.strip.borrow_mut();
-					let rebuild = match strip.as_ref() {
-						Some(s) => s.bar_w != bar_w || s.data_ptr != data_ptr,
-						None => true,
-					};
-					if rebuild {
-						*strip = rasterize_waveform_strip(self.data, bar_w).map(|handle| StripCache {
-							bar_w,
-							data_ptr,
-							handle,
-						});
-					}
-				}
-
-				if let Some(strip) = state.strip.borrow().as_ref() {
-					let track_px = (count * ppp) as f32;
-					let x = center_x - (current_index * ppp) as f32;
-					let img = iced::advanced::image::Image::new(strip.handle.clone())
-						.filter_method(iced::advanced::image::FilterMethod::Nearest)
-						.snap(false);
-					frame.draw_image(
-						Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
-						img,
-					);
-				}
-			} else {
-				// Zoomed out: Nearest-downsampling a 1px strip blinks as scroll
-				// remaps screen columns to sparse texels. Peak-aggregate instead.
-				let data_step = 1.0 / ppp;
-				let cols = width.ceil() as usize;
-				for col in 0..cols {
-					let x = col as f32;
-					let index_f = current_index + (x as f64 - center_x as f64) / ppp;
-					if index_f < 0.0 {
-						continue;
-					}
-					let i0 = index_f as usize;
-					if i0 >= self.data.len() {
-						continue;
-					}
-					let i1 = ((index_f + data_step).ceil() as usize)
-						.min(self.data.len())
-						.max(i0 + 1);
-
-					let mut peak = 0.0f32;
-					let mut r = 0.0f32;
-					let mut g = 0.0f32;
-					let mut b = 0.0f32;
-					let mut n = 0.0f32;
-					for p in &self.data[i0..i1] {
-						peak = peak.max(p.amplitude);
-						r += p.color[0];
-						g += p.color[1];
-						b += p.color[2];
-						n += 1.0;
-					}
-					if n <= 0.0 {
-						continue;
-					}
-					r /= n;
-					g /= n;
-					b /= n;
-
-					let amp = (peak * mid_y).max(0.5);
-					frame.fill_rectangle(
-						Point::new(x, mid_y - amp),
-						Size::new(1.0, amp * 2.0),
-						Color::from_rgb(r, g, b),
-					);
-				}
+			// Strip is baked on load and passed in — zoom only changes blit size.
+			if let Some(handle) = self.strip {
+				let track_px = (count * ppp) as f32;
+				let x = center_x - (current_index * ppp) as f32;
+				let img = iced::advanced::image::Image::new(handle.clone())
+					.filter_method(iced::advanced::image::FilterMethod::Nearest)
+					.snap(false);
+				frame.draw_image(
+					Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
+					img,
+				);
 			}
 
 			frame.fill_rectangle(

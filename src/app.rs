@@ -15,7 +15,7 @@ use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
 use crate::ui::spectrum::Spectrum;
 use crate::ui::waveform::{
-	OverviewWaveform, Waveform, WaveformOutput, build_overview,
+	OverviewWaveform, Waveform, WaveformOutput, build_overview, rasterize_waveform_strip,
 };
 use crate::ui::wipe::WipeOverlay;
 
@@ -29,6 +29,7 @@ struct DeckState {
 	spectrum_buf: VecDeque<f32>,
 	overview_cache: Cache,
 	waveform: Vec<analysis::WaveformPoint>,
+	waveform_strip: Option<iced::widget::image::Handle>,
 	overview_waveform: Vec<analysis::WaveformPoint>,
 	zoom_level: f32,
 
@@ -56,6 +57,7 @@ impl Default for DeckState {
 			spectrum_buf: VecDeque::with_capacity(2048),
 			overview_cache: Cache::default(),
 			waveform: Vec::new(),
+			waveform_strip: None,
 			overview_waveform: Vec::new(),
 			zoom_level: 1.0,
 
@@ -311,6 +313,7 @@ impl App {
 				match result {
 					Ok(data) => {
 						self.decks[id].overview_waveform = build_overview(&data.waveform);
+						self.decks[id].waveform_strip = rasterize_waveform_strip(&data.waveform);
 						self.decks[id].waveform = data.waveform.clone();
 						self.decks[id].overview_cache.clear();
 						let mut deck = self.audio_engine.decks[id].lock().unwrap();
@@ -319,6 +322,7 @@ impl App {
 					}
 					Err(e) => {
 						self.decks[id].waveform.clear();
+						self.decks[id].waveform_strip = None;
 						self.decks[id].overview_waveform.clear();
 						self.decks[id].overview_cache.clear();
 						log::error!("Error loading track {}: {}", id, e);
@@ -610,6 +614,7 @@ impl App {
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
 					&state.waveform,
+					state.waveform_strip.as_ref(),
 					snap.anchor.clone(),
 					snap.anchor_ns.clone(),
 					snap.speed.clone(),
