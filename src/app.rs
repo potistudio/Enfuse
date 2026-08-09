@@ -85,6 +85,11 @@ pub(super) struct App {
 	scan_count: usize,
 
 	last_tick: Option<std::time::Instant>,
+	/// Dummy-scroll frame-time diagnostics (ms).
+	frame_dt_sum: f32,
+	frame_dt_n: u32,
+	frame_dt_max: f32,
+	frame_log_at: Option<std::time::Instant>,
 }
 
 impl Default for App {
@@ -103,11 +108,15 @@ impl Default for App {
 			scanning_roots: None,
 			scan_count: 0,
 			last_tick: None,
+			frame_dt_sum: 0.0,
+			frame_dt_n: 0,
+			frame_dt_max: 0.0,
+			frame_log_at: None,
 		};
 
 		if audio::dummy_scroll_enabled() {
 			eprintln!(
-				"[enfuse] ENFUSE_DUMMY_SCROLL: minimal markers only (no waveform columns)."
+				"[enfuse] ENFUSE_DUMMY_SCROLL: dense 4px lines + frame-dt log (no ~200BPM marker pulse)."
 			);
 			let data = audio::make_dummy_scroll_data();
 			app.decks[0].overview_waveform = build_overview(&data.waveform);
@@ -254,6 +263,27 @@ impl App {
 					1.0 / 60.0
 				};
 				self.last_tick = Some(now);
+				if audio::dummy_scroll_enabled() {
+					let dt_ms = dt * 1000.0;
+					self.frame_dt_sum += dt_ms;
+					self.frame_dt_n += 1;
+					self.frame_dt_max = self.frame_dt_max.max(dt_ms);
+					let should_log = self
+						.frame_log_at
+						.map(|t| now.duration_since(t).as_secs_f32() >= 1.0)
+						.unwrap_or(true);
+					if should_log && self.frame_dt_n > 0 {
+						let avg = self.frame_dt_sum / self.frame_dt_n as f32;
+						eprintln!(
+							"[enfuse] frame dt: avg={avg:.2}ms max={:.2}ms n={}",
+							self.frame_dt_max, self.frame_dt_n
+						);
+						self.frame_dt_sum = 0.0;
+						self.frame_dt_n = 0;
+						self.frame_dt_max = 0.0;
+						self.frame_log_at = Some(now);
+					}
+				}
 				self.tick_wipe(dt);
 				self.tick_bpm_anim(dt);
 				for deck in &self.audio_engine.decks {
@@ -559,6 +589,35 @@ impl App {
 				}
 			})
 			.collect();
+
+		// Dummy: one canvas only — strip browser/mixer/disc so they can't pulse the frame loop.
+		if audio::dummy_scroll_enabled() {
+			let snap = &snaps[0];
+			let state = &self.decks[0];
+			let waveform: Element<WaveformOutput> = Element::from(
+				Canvas::new(Waveform::new(
+					&state.waveform,
+					snap.anchor.clone(),
+					snap.anchor_ns.clone(),
+					snap.speed.clone(),
+					snap.bpm,
+					snap.beat_offset,
+					snap.sample_rate,
+					snap.channels,
+					state.zoom_level,
+					true,
+				))
+				.width(Length::Fill)
+				.height(Length::Fill),
+			);
+			return container(waveform.map(|out| match out {
+				WaveformOutput::Zoom(z) => Message::DeckZoom(0, z),
+				_ => Message::Noop,
+			}))
+			.width(Length::Fill)
+			.height(Length::Fill)
+			.into();
+		}
 
 		let build_deck = |id: usize| -> (Element<'_, Message>, Element<'_, Message>, Element<'_, Message>) {
 			let snap = &snaps[id];

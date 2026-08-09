@@ -206,22 +206,22 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		let height = bounds.height;
 		let ppp = self.pixels_per_point();
 
-		// Dummy isolation: only a few moving markers — if 緩急 remains, it's the
-		// frame loop / compositor, not waveform column drawing.
+		// Dummy isolation: dense fine lines — period ≪ perception, so any remaining
+		// 緩急 must be frame-time jitter, not features crossing the playhead.
 		if audio::dummy_scroll_enabled() {
 			let center_x = width / 2.0;
 			let idx = self.playhead_index();
-			let spacing_px = 64.0f64;
+			let spacing_px = 4.0f64;
 			let phase = (idx * ppp).rem_euclid(spacing_px);
 			let mut x = center_x - phase as f32;
-			while x > -2.0 {
+			while x > -1.0 {
 				x -= spacing_px as f32;
 			}
-			while x < width + 2.0 {
+			while x < width + 1.0 {
 				frame.fill_rectangle(
-					Point::new(x, 0.0),
-					Size::new(2.0, height),
-					Color::from_rgba(0.4, 0.85, 1.0, 0.9),
+					Point::new(x, height * 0.25),
+					Size::new(1.0, height * 0.5),
+					Color::from_rgba(0.45, 0.8, 1.0, 0.55),
 				);
 				x += spacing_px as f32;
 			}
