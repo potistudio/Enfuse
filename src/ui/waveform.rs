@@ -46,7 +46,9 @@ fn frames_per_point(channels: u16) -> f64 {
 }
 
 /// Horizontal scale is time-based (not BPM). zoom=1 → this many px per second of audio.
+/// Dummy isolation uses a slower rate so hitch is human-perceptible.
 const PIXELS_PER_SECOND: f64 = 256.0;
+const DUMMY_PIXELS_PER_SECOND: f64 = 48.0;
 
 fn pixels_per_point(channels: u16, sample_rate: u32, zoom: f32) -> f64 {
 	if sample_rate == 0 {
@@ -56,7 +58,12 @@ fn pixels_per_point(channels: u16, sample_rate: u32, zoom: f32) -> f64 {
 	if points_per_second <= 0.0 {
 		return 0.0;
 	}
-	(PIXELS_PER_SECOND * zoom as f64) / points_per_second
+	let pps = if audio::dummy_scroll_enabled() {
+		DUMMY_PIXELS_PER_SECOND
+	} else {
+		PIXELS_PER_SECOND
+	};
+	(pps * zoom as f64) / points_per_second
 }
 
 pub struct Waveform<'a> {
@@ -160,7 +167,11 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					let dt = now.duration_since(drag.last_time).as_secs_f32();
 					if dt > 0.001 {
 						let dx = cursor_position.x - drag.last_x;
-						let pps = (PIXELS_PER_SECOND as f32) * self.zoom;
+						let pps = if audio::dummy_scroll_enabled() {
+							DUMMY_PIXELS_PER_SECOND as f32
+						} else {
+							PIXELS_PER_SECOND as f32
+						} * self.zoom;
 						let sensitivity = if pps > 0.0 { 1.0 / pps } else { 0.005 };
 						let speed = -(dx / dt) * sensitivity;
 						drag.last_x = cursor_position.x;
@@ -189,22 +200,22 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		let height = bounds.height;
 		let ppp = self.pixels_per_point();
 
-		// Dummy isolation: dense fine lines — period ≪ perception, so any remaining
-		// 緩急 must be frame-time jitter, not features crossing the playhead.
+		// Dummy isolation: SLOW + WIDE markers so hitch is human-visible.
+		// (~48 px/s, 240px spacing → one line crosses center every ~5s)
 		if audio::dummy_scroll_enabled() {
 			let center_x = width / 2.0;
 			let idx = self.playhead_index();
-			let spacing_px = 4.0f64;
+			let spacing_px = 240.0f64;
 			let phase = (idx * ppp).rem_euclid(spacing_px);
 			let mut x = center_x - phase as f32;
-			while x > -1.0 {
+			while x > -4.0 {
 				x -= spacing_px as f32;
 			}
-			while x < width + 1.0 {
+			while x < width + 4.0 {
 				frame.fill_rectangle(
-					Point::new(x, height * 0.25),
-					Size::new(1.0, height * 0.5),
-					Color::from_rgba(0.45, 0.8, 1.0, 0.55),
+					Point::new(x - 1.5, 0.0),
+					Size::new(3.0, height),
+					Color::from_rgba(0.35, 0.85, 1.0, 0.95),
 				);
 				x += spacing_px as f32;
 			}

@@ -116,7 +116,7 @@ impl Default for App {
 
 		if audio::dummy_scroll_enabled() {
 			eprintln!(
-				"[enfuse] ENFUSE_DUMMY_SCROLL: dense 4px lines + frame-dt log (no ~200BPM marker pulse)."
+				"[enfuse] ENFUSE_DUMMY_SCROLL: slow 48px/s, wide 240px markers (human-perceptible)."
 			);
 			let data = audio::make_dummy_scroll_data();
 			app.decks[0].overview_waveform = build_overview(&data.waveform);
