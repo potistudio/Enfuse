@@ -14,7 +14,9 @@ use crate::ui::browser::{self, BrowserView};
 use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
 use crate::ui::spectrum::Spectrum;
-use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput, build_overview};
+use crate::ui::waveform::{
+	OverviewWaveform, Waveform, WaveformOutput, build_overview, rasterize_waveform_strip,
+};
 use crate::ui::wipe::WipeOverlay;
 
 const WIPE_DURATION_SECS: f32 = 0.5;
@@ -26,9 +28,8 @@ struct DeckState {
 	progress: f32,
 	spectrum_buf: VecDeque<f32>,
 	overview_cache: Cache,
-	/// Full waveform points (viewport is baked each frame from this).
-	waveform: Vec<analysis::WaveformPoint>,
 	waveform_len: usize,
+	waveform_image: Option<iced::widget::image::Handle>,
 	overview_waveform: Vec<analysis::WaveformPoint>,
 	zoom_level: f32,
 
@@ -55,8 +56,8 @@ impl Default for DeckState {
 			progress: 0.0,
 			spectrum_buf: VecDeque::with_capacity(2048),
 			overview_cache: Cache::default(),
-			waveform: Vec::new(),
 			waveform_len: 0,
+			waveform_image: None,
 			overview_waveform: Vec::new(),
 			zoom_level: 1.0,
 
@@ -309,7 +310,7 @@ impl App {
 				self.decks[id].loading = None;
 				match result {
 					Ok(data) => {
-						self.decks[id].waveform = data.waveform.clone();
+						self.decks[id].waveform_image = rasterize_waveform_strip(&data.waveform);
 						self.decks[id].overview_waveform = build_overview(&data.waveform);
 						self.decks[id].waveform_len = data.waveform.len();
 						self.decks[id].overview_cache.clear();
@@ -318,7 +319,7 @@ impl App {
 						deck.play();
 					}
 					Err(e) => {
-						self.decks[id].waveform.clear();
+						self.decks[id].waveform_image = None;
 						self.decks[id].overview_waveform.clear();
 						self.decks[id].waveform_len = 0;
 						self.decks[id].overview_cache.clear();
@@ -608,7 +609,8 @@ impl App {
 
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
-					&state.waveform,
+					state.waveform_image.as_ref(),
+					state.waveform_len,
 					snap.cursor.clone(),
 					snap.duration_frames,
 					snap.bpm,

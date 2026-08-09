@@ -5,6 +5,11 @@ use iced::{Color, Point, Rectangle, Size, Theme};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const CENTER_LINE_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 1.0);
+const BEAT_GRID_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.3);
+const BAR_GRID_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.7);
+pub const WAVEFORM_STRIP_HEIGHT: u32 = 100;
+
 #[derive(Debug, Clone, Copy)]
 pub enum WaveformOutput {
 	Seek(f32),
@@ -22,7 +27,6 @@ struct Drag {
 #[derive(Debug, Default)]
 pub struct WaveformState {
 	drag: Option<Drag>,
-	pixels: std::cell::RefCell<Vec<u8>>,
 }
 
 fn playhead_ratio(cursor: &AtomicU64, duration_frames: f64) -> f64 {
@@ -32,8 +36,42 @@ fn playhead_ratio(cursor: &AtomicU64, duration_frames: f64) -> f64 {
 	(f64::from_bits(cursor.load(Ordering::Relaxed)) / duration_frames).clamp(0.0, 1.0)
 }
 
+/// One column per waveform point — uploaded once on load. Scrolling is a GPU blit.
+pub fn rasterize_waveform_strip(data: &[analysis::WaveformPoint]) -> Option<iced::widget::image::Handle> {
+	if data.is_empty() {
+		return None;
+	}
+	let width = data.len() as u32;
+	let height = WAVEFORM_STRIP_HEIGHT;
+	let mid_y = height as f32 / 2.0;
+	let mut pixels = vec![0u8; (width * height * 4) as usize];
+
+	for px in pixels.chunks_exact_mut(4) {
+		px[3] = 51;
+	}
+
+	for (x, p) in data.iter().enumerate() {
+		let amp = (p.amplitude * mid_y).max(1.0);
+		let y0 = ((mid_y - amp).floor() as i32).clamp(0, height as i32 - 1) as u32;
+		let y1 = ((mid_y + amp).ceil() as i32).clamp(0, height as i32) as u32;
+		let ru = (p.color[0] * 255.0).clamp(0.0, 255.0) as u8;
+		let gu = (p.color[1] * 255.0).clamp(0.0, 255.0) as u8;
+		let bu = (p.color[2] * 255.0).clamp(0.0, 255.0) as u8;
+		for y in y0..y1 {
+			let idx = ((y * width + x as u32) * 4) as usize;
+			pixels[idx] = ru;
+			pixels[idx + 1] = gu;
+			pixels[idx + 2] = bu;
+			pixels[idx + 3] = 255;
+		}
+	}
+
+	Some(iced::widget::image::Handle::from_rgba(width, height, pixels))
+}
+
 pub struct Waveform<'a> {
-	data: &'a [analysis::WaveformPoint],
+	image: Option<&'a iced::widget::image::Handle>,
+	data_len: usize,
 	cursor: Arc<AtomicU64>,
 	duration_frames: f64,
 	bpm: f32,
@@ -45,7 +83,8 @@ pub struct Waveform<'a> {
 
 impl<'a> Waveform<'a> {
 	pub fn new(
-		data: &'a [analysis::WaveformPoint],
+		image: Option<&'a iced::widget::image::Handle>,
+		data_len: usize,
 		cursor: Arc<AtomicU64>,
 		duration_frames: f64,
 		bpm: f32,
@@ -55,7 +94,8 @@ impl<'a> Waveform<'a> {
 		is_playing: bool,
 	) -> Self {
 		Self {
-			data,
+			image,
+			data_len,
 			cursor,
 			duration_frames,
 			bpm,
@@ -87,152 +127,6 @@ impl<'a> Waveform<'a> {
 			0.0
 		}
 	}
-
-	/// Bake the visible window into RGBA. Sub-pixel `pos` is sampled in float index space
-	/// so motion does not depend on integer geometry snaps or a downsampled strip.
-	fn bake_viewport(&self, pixels: &mut Vec<u8>, width: u32, height: u32) {
-		let needed = (width * height * 4) as usize;
-		if pixels.len() != needed {
-			pixels.resize(needed, 0);
-		}
-		pixels.fill(0);
-
-		if self.data.is_empty() || width == 0 || height == 0 {
-			return;
-		}
-
-		let ppp = self.pixels_per_point();
-		if ppp <= 0.0 {
-			return;
-		}
-
-		let count = self.data.len() as f64;
-		let current_index = self.pos() * count;
-		let center_x = width as f64 / 2.0;
-		let mid_y = height as f64 / 2.0;
-		let data_step = 1.0 / ppp;
-
-		// Background ~0.2 alpha
-		for px in pixels.chunks_exact_mut(4) {
-			px[0] = 0;
-			px[1] = 0;
-			px[2] = 0;
-			px[3] = 51;
-		}
-
-		for x in 0..width {
-			let index_f = current_index + (x as f64 - center_x) / ppp;
-			if index_f < 0.0 || index_f >= count {
-				continue;
-			}
-			let i0 = index_f as usize;
-			let i1 = ((index_f + data_step).ceil() as usize)
-				.min(self.data.len())
-				.max(i0 + 1);
-
-			let mut peak = 0.0f32;
-			let mut r = 0.0f32;
-			let mut g = 0.0f32;
-			let mut b = 0.0f32;
-			let mut n = 0.0f32;
-			for p in &self.data[i0..i1] {
-				peak = peak.max(p.amplitude);
-				r += p.color[0];
-				g += p.color[1];
-				b += p.color[2];
-				n += 1.0;
-			}
-			if n <= 0.0 {
-				continue;
-			}
-			r /= n;
-			g /= n;
-			b /= n;
-
-			let amp = (peak as f64 * mid_y).max(1.0);
-			let y0 = ((mid_y - amp).floor() as i32).clamp(0, height as i32 - 1) as u32;
-			let y1 = ((mid_y + amp).ceil() as i32).clamp(0, height as i32) as u32;
-			let ru = (r * 255.0).clamp(0.0, 255.0) as u8;
-			let gu = (g * 255.0).clamp(0.0, 255.0) as u8;
-			let bu = (b * 255.0).clamp(0.0, 255.0) as u8;
-
-			for y in y0..y1 {
-				let idx = ((y * width + x) * 4) as usize;
-				pixels[idx] = ru;
-				pixels[idx + 1] = gu;
-				pixels[idx + 2] = bu;
-				pixels[idx + 3] = 255;
-			}
-		}
-
-		// Center line (fixed in viewport — no snap jitter relative to waveform).
-		let cx0 = ((center_x - 1.0).floor() as i32).clamp(0, width as i32 - 1) as u32;
-		let cx1 = ((center_x + 1.0).ceil() as i32).clamp(0, width as i32) as u32;
-		for x in cx0..cx1 {
-			for y in 0..height {
-				let idx = ((y * width + x) * 4) as usize;
-				pixels[idx] = 255;
-				pixels[idx + 1] = 255;
-				pixels[idx + 2] = 255;
-				pixels[idx + 3] = 255;
-			}
-		}
-
-		// Beat grid with 2-column coverage for fractional x (reduces stair-step).
-		if self.bpm > 0.0 {
-			let samples_per_point = 64.0;
-			let samples_per_beat = (60.0 / self.bpm as f64) * self.sample_rate as f64;
-			let points_per_beat = samples_per_beat / samples_per_point;
-			let beat_offset_in_points =
-				self.beat_offset as f64 * self.sample_rate as f64 / samples_per_point;
-			let visible_points = (width as f64 / 2.0) / ppp + 2.0;
-			let min_index = current_index - visible_points;
-			let max_index = current_index + visible_points;
-			let start_beat = ((min_index - beat_offset_in_points) / points_per_beat).ceil() as i32;
-			let end_beat = ((max_index - beat_offset_in_points) / points_per_beat).floor() as i32;
-
-			for beat in start_beat..=end_beat {
-				let beat_index = beat_offset_in_points + beat as f64 * points_per_beat;
-				let x_f = center_x + (beat_index - current_index) * ppp;
-				let is_bar = beat.rem_euclid(4) == 0;
-				let (cr, cg, cb, ca) = if is_bar {
-					(255u8, 255, 255, 178) // ~0.7
-				} else {
-					(255, 255, 255, 77) // ~0.3
-				};
-				let half = if is_bar { 1.0 } else { 0.5 };
-				let x0 = ((x_f - half).floor() as i32).clamp(0, width as i32 - 1);
-				let x1 = ((x_f + half).ceil() as i32).clamp(0, width as i32);
-				for x in x0..x1 {
-					// Coverage weight by distance to center of line.
-					let cover = (1.0 - ((x as f64 + 0.5) - x_f).abs() / half.max(0.5)).clamp(0.0, 1.0);
-					let a = (ca as f64 * cover) as u8;
-					if a == 0 {
-						continue;
-					}
-					for y in 0..height {
-						let idx = ((y * width + x as u32) * 4) as usize;
-						// Alpha-over white-ish grid onto existing pixel.
-						let src_a = a as f64 / 255.0;
-						let dst_a = pixels[idx + 3] as f64 / 255.0;
-						let out_a = src_a + dst_a * (1.0 - src_a);
-						if out_a <= 0.0 {
-							continue;
-						}
-						let blend = |s: u8, d: u8| -> u8 {
-							(((s as f64 * src_a) + (d as f64 * dst_a * (1.0 - src_a))) / out_a)
-								.round()
-								.clamp(0.0, 255.0) as u8
-						};
-						pixels[idx] = blend(cr, pixels[idx]);
-						pixels[idx + 1] = blend(cg, pixels[idx + 1]);
-						pixels[idx + 2] = blend(cb, pixels[idx + 2]);
-						pixels[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-					}
-				}
-			}
-		}
-	}
 }
 
 impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
@@ -255,24 +149,22 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		let cursor_position = cursor.position_in(bounds)?;
 
 		match event {
-			canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-				match delta {
-					mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => {
-						let zoom_sensitivity = 0.02;
-						let new_zoom = (self.zoom + y * zoom_sensitivity).clamp(0.2, 5.0);
-						if (new_zoom - self.zoom).abs() > 0.001 {
-							return Some(canvas::Action::publish(WaveformOutput::Zoom(new_zoom)).and_capture());
-						}
+			canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => match delta {
+				mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => {
+					let new_zoom = (self.zoom + *y * 0.02).clamp(0.2, 5.0);
+					if (new_zoom - self.zoom).abs() > 0.001 {
+						Some(canvas::Action::publish(WaveformOutput::Zoom(new_zoom)).and_capture())
+					} else {
+						None
 					}
 				}
-				None
-			}
+			},
 			canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
 				state.drag = Some(Drag {
 					last_x: cursor_position.x,
 					last_time: std::time::Instant::now(),
 				});
-				if !self.data.is_empty() {
+				if self.data_len > 0 {
 					Some(canvas::Action::publish(WaveformOutput::Scratch(0.0)).and_capture())
 				} else {
 					Some(canvas::Action::capture())
@@ -288,14 +180,9 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					let dt = now.duration_since(drag.last_time).as_secs_f32();
 					if dt > 0.001 {
 						let dx = cursor_position.x - drag.last_x;
-						let target_beat_width = 128.0 * self.zoom;
 						let bpm = if self.bpm > 0.0 { self.bpm } else { 120.0 };
-						let pixels_per_second = target_beat_width * (bpm / 60.0);
-						let sensitivity = if pixels_per_second > 0.0 {
-							1.0 / pixels_per_second
-						} else {
-							0.005
-						};
+						let pps = 128.0 * self.zoom * (bpm / 60.0);
+						let sensitivity = if pps > 0.0 { 1.0 / pps } else { 0.005 };
 						let speed = -(dx / dt) * sensitivity;
 						drag.last_x = cursor_position.x;
 						drag.last_time = now;
@@ -310,37 +197,69 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 	fn draw(
 		&self,
-		state: &Self::State,
+		_state: &Self::State,
 		renderer: &iced::Renderer,
 		_theme: &Theme,
 		bounds: Rectangle,
 		_cursor: mouse::Cursor,
 	) -> Vec<Geometry> {
-		let width = bounds.width.max(1.0).round() as u32;
-		let height = bounds.height.max(1.0).round() as u32;
-
-		let handle = {
-			let mut pixels = state.pixels.borrow_mut();
-			self.bake_viewport(&mut pixels, width, height);
-			iced::widget::image::Handle::from_rgba(width, height, pixels.clone())
-		};
-
 		let mut frame = canvas::Frame::new(renderer, bounds.size());
-		let img = iced::advanced::image::Image::new(handle)
-			.filter_method(iced::advanced::image::FilterMethod::Nearest)
-			.snap(false);
-		frame.draw_image(
-			Rectangle::new(Point::ORIGIN, Size::new(width as f32, height as f32)),
-			img,
-		);
+		frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgba(0.0, 0.0, 0.0, 0.2));
+
+		let width = bounds.width;
+		let height = bounds.height;
+		let center_x = width / 2.0;
+		let ppp = self.pixels_per_point();
+
+		if self.data_len > 0 && ppp > 0.0 {
+			let count = self.data_len as f64;
+			let current_index = self.pos() * count;
+
+			if let Some(handle) = self.image {
+				let track_px = (count * ppp) as f32;
+				let x = center_x - (current_index * ppp) as f32;
+				let img = iced::advanced::image::Image::new(handle.clone())
+					.filter_method(iced::advanced::image::FilterMethod::Linear)
+					.snap(false);
+				frame.draw_image(
+					Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
+					img,
+				);
+			}
+
+			frame.fill_rectangle(Point::new(center_x - 1.0, 0.0), Size::new(2.0, height), CENTER_LINE_COLOR);
+
+			if self.bpm > 0.0 {
+				let samples_per_point = 64.0;
+				let samples_per_beat = (60.0 / self.bpm as f64) * self.sample_rate as f64;
+				let points_per_beat = samples_per_beat / samples_per_point;
+				let beat_offset_in_points =
+					self.beat_offset as f64 * self.sample_rate as f64 / samples_per_point;
+				let visible_points = (width as f64 / 2.0) / ppp + 2.0;
+				let min_index = current_index - visible_points;
+				let max_index = current_index + visible_points;
+				let start_beat = ((min_index - beat_offset_in_points) / points_per_beat).ceil() as i32;
+				let end_beat = ((max_index - beat_offset_in_points) / points_per_beat).floor() as i32;
+
+				for beat in start_beat..=end_beat {
+					let beat_index = beat_offset_in_points + beat as f64 * points_per_beat;
+					let x = center_x + ((beat_index - current_index) * ppp) as f32;
+					let is_bar = beat.rem_euclid(4) == 0;
+					let (w, color) = if is_bar {
+						(2.0, BAR_GRID_COLOR)
+					} else {
+						(1.0, BEAT_GRID_COLOR)
+					};
+					frame.fill_rectangle(Point::new(x - w / 2.0, 0.0), Size::new(w, height), color);
+				}
+			}
+		}
 
 		vec![frame.into_geometry()]
 	}
 }
 
 /// 曲全体を圧縮表示する俯瞰波形（クリック／ドラッグでシーク）。
-///
-/// `data` は予めダウンサンプル済みの短い配列を渡すこと（毎フレーム全波形を渡さない）。
 pub struct OverviewWaveform<'a> {
 	data: &'a [analysis::WaveformPoint],
 	full_len: usize,
@@ -355,7 +274,6 @@ pub struct OverviewWaveform<'a> {
 
 pub const OVERVIEW_POINTS: usize = 2048;
 
-/// 俯瞰表示用にピーク保持で間引く。
 pub fn build_overview(data: &[analysis::WaveformPoint]) -> Vec<analysis::WaveformPoint> {
 	if data.len() <= OVERVIEW_POINTS {
 		return data.to_vec();
