@@ -490,24 +490,15 @@ pub fn make_dummy_scroll_data() -> DeckData {
 	let mut waveform = Vec::with_capacity(n_points);
 	for i in 0..n_points {
 		let t = i as f64 * frames_per_point as f64 / sample_rate as f64;
-		// Smooth carrier so any scroll 緩急 is not confused with content flicker.
-		let carrier = ((t * 2.0 * std::f64::consts::PI * 3.0).sin() * 0.35) as f32;
-		// Narrow spikes every 0.3s (≈200 BPM) — reference pulse in the wave itself.
-		let phase = t % 0.3;
-		let spike = if phase < 0.02 {
-			((1.0 - phase / 0.02) as f32) * 0.9
-		} else {
-			0.0
-		};
-		let amp = (carrier.abs() + spike).min(1.0);
+		// Smooth only — no periodic spikes (those read as scroll 緩急).
+		let amp = ((t * 2.0 * std::f64::consts::PI * 2.0).sin() * 0.45
+			+ (t * 2.0 * std::f64::consts::PI * 0.37).sin() * 0.25)
+			.abs() as f32;
+		let amp = amp.clamp(0.05, 1.0);
 		waveform.push(analysis::WaveformPoint {
 			min: -amp,
 			max: amp,
-			color: if spike > 0.1 {
-				[1.0, 0.85, 0.2]
-			} else {
-				[0.35, 0.75, 0.95]
-			},
+			color: [0.35, 0.75, 0.95],
 		});
 	}
 
@@ -517,7 +508,7 @@ pub fn make_dummy_scroll_data() -> DeckData {
 		channels,
 		sample_rate,
 		duration: Duration::from_secs_f64(seconds),
-		bpm: 200.0,
+		bpm: 0.0,
 		beat_offset: 0.0,
 		path: PathBuf::from("dummy-scroll"),
 	}
