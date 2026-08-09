@@ -1,9 +1,15 @@
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::f32::consts::PI;
 
+/// Audio samples per waveform point. Keep in sync with UI zoom/beat math.
+pub const WAVEFORM_STRIDE: usize = 32;
+
 #[derive(Clone, Debug, Default)]
 pub struct WaveformPoint {
-	pub amplitude: f32,
+	/// Lowest sample in this stride window.
+	pub min: f32,
+	/// Highest sample in this stride window.
+	pub max: f32,
 	pub color: [f32; 3], // {R, G, B}
 }
 
@@ -11,7 +17,7 @@ pub fn analyze_waveform(samples: &[f32], sample_rate: u32) -> Vec<WaveformPoint>
 	let mut planner = FftPlanner::new();
 	let fft_window = 4096; // Smaller window for better time resolution (~10.7Hz per bin @ 44.1kHz)
 	let hop_size = fft_window / 2; // 50% overlap for smoother transitions
-	let stride = 64; // Output resolution
+	let stride = WAVEFORM_STRIDE;
 
 	let fft = planner.plan_fft_forward(fft_window);
 	let mut scratch = vec![Complex::new(0.0, 0.0); fft_window];
@@ -96,14 +102,11 @@ pub fn analyze_waveform(samples: &[f32], sample_rate: u32) -> Vec<WaveformPoint>
 			}
 		};
 
-		// Generate points for this window's hop region
+		// Generate points for this window's hop region (min/max per stride).
 		let hop_end = (window_start + hop_size).min(samples.len());
 		for i in (window_start..hop_end).step_by(stride) {
-			if i < samples.len() {
-				points.push(WaveformPoint {
-					amplitude: samples[i],
-					color,
-				});
+			if let Some(point) = stride_minmax(samples, i, stride, color) {
+				points.push(point);
 			}
 		}
 
@@ -118,14 +121,36 @@ pub fn analyze_waveform(samples: &[f32], sample_rate: u32) -> Vec<WaveformPoint>
 		let last_color = points.last().map(|p| p.color).unwrap_or(default_color);
 
 		for i in (remaining_start..samples.len()).step_by(stride) {
-			points.push(WaveformPoint {
-				amplitude: samples[i],
-				color: last_color,
-			});
+			if let Some(point) = stride_minmax(samples, i, stride, last_color) {
+				points.push(point);
+			}
 		}
 	}
 
 	points
+}
+
+fn stride_minmax(
+	samples: &[f32],
+	start: usize,
+	stride: usize,
+	color: [f32; 3],
+) -> Option<WaveformPoint> {
+	if start >= samples.len() {
+		return None;
+	}
+	let end = (start + stride).min(samples.len());
+	let mut lo = samples[start];
+	let mut hi = samples[start];
+	for &s in &samples[start + 1..end] {
+		lo = lo.min(s);
+		hi = hi.max(s);
+	}
+	Some(WaveformPoint {
+		min: lo,
+		max: hi,
+		color,
+	})
 }
 
 /// BPM検出の結果を保持する構造体

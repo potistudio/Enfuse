@@ -47,8 +47,7 @@ fn playhead_ratio(
 
 /// One texel per analysis point. Bake on track load — never on zoom — so wheel
 /// zoom cannot stall the UI or flash a blank frame while a new texture uploads.
-/// Draws an oscilloscope-style wave (signed sample → y), connecting consecutive
-/// points so the strip reads as a continuous wave instead of mirrored volume bars.
+/// Each column is the min–max span of that stride window (signed wave envelope).
 pub fn rasterize_waveform_strip(
 	data: &[analysis::WaveformPoint],
 ) -> Option<iced::widget::image::Handle> {
@@ -68,13 +67,11 @@ pub fn rasterize_waveform_strip(
 		(mid_y - amp.clamp(-1.0, 1.0) * (mid_y - 1.0)).clamp(0.0, (height - 1) as f32)
 	};
 
-	let mut prev_y = sample_y(data[0].amplitude);
 	for (x, p) in data.iter().enumerate() {
-		let y = sample_y(p.amplitude);
-		// Vertical span from previous sample to this one → continuous wave.
-		let mut y0 = prev_y.min(y).floor() as i32;
-		let mut y1 = prev_y.max(y).ceil() as i32;
-		// Keep a 2px stroke so flat/near-silent segments stay visible.
+		let y_top = sample_y(p.max);
+		let y_bot = sample_y(p.min);
+		let mut y0 = y_top.min(y_bot).floor() as i32;
+		let mut y1 = y_top.max(y_bot).ceil() as i32;
 		if y1 <= y0 {
 			y1 = y0 + 1;
 		}
@@ -91,7 +88,6 @@ pub fn rasterize_waveform_strip(
 			pixels[idx + 2] = bu;
 			pixels[idx + 3] = 255;
 		}
-		prev_y = y;
 	}
 
 	Some(iced::widget::image::Handle::from_rgba(width, height, pixels))
@@ -154,7 +150,7 @@ impl<'a> Waveform<'a> {
 	fn pixels_per_point(&self) -> f64 {
 		const PIXELS_PER_BAR: f64 = 1.0;
 		let target_beat_width = 128.0 * self.zoom as f64;
-		let samples_per_point = 64.0;
+		let samples_per_point = analysis::WAVEFORM_STRIDE as f64;
 		let data_step = if self.bpm > 0.0 && self.sample_rate > 0 {
 			let samples_per_beat = (60.0 / self.bpm as f64) * self.sample_rate as f64;
 			let points_per_beat = samples_per_beat / samples_per_point;
@@ -248,7 +244,7 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let count = self.data.len() as f64;
 			let current_index = self.pos() * count;
 			let center_x = width / 2.0;
-			let samples_per_point = 64.0;
+			let samples_per_point = analysis::WAVEFORM_STRIDE as f64;
 
 			// Strip is baked on load and passed in — zoom only changes blit size.
 			if let Some(handle) = self.strip {
@@ -323,16 +319,15 @@ pub fn build_overview(data: &[analysis::WaveformPoint]) -> Vec<analysis::Wavefor
 	for i in 0..OVERVIEW_POINTS {
 		let i0 = i * data.len() / OVERVIEW_POINTS;
 		let i1 = ((i + 1) * data.len() / OVERVIEW_POINTS).max(i0 + 1);
-		// Keep the signed peak (max |sample|) so the overview stays a wave, not |amp|.
-		let mut peak = 0.0f32;
+		let mut lo = f32::INFINITY;
+		let mut hi = f32::NEG_INFINITY;
 		let mut r = 0.0f32;
 		let mut g = 0.0f32;
 		let mut b = 0.0f32;
 		let mut n = 0.0f32;
 		for p in &data[i0..i1] {
-			if p.amplitude.abs() > peak.abs() {
-				peak = p.amplitude;
-			}
+			lo = lo.min(p.min);
+			hi = hi.max(p.max);
 			r += p.color[0];
 			g += p.color[1];
 			b += p.color[2];
@@ -340,7 +335,8 @@ pub fn build_overview(data: &[analysis::WaveformPoint]) -> Vec<analysis::Wavefor
 		}
 		if n > 0.0 {
 			out.push(analysis::WaveformPoint {
-				amplitude: peak,
+				min: lo,
+				max: hi,
 				color: [r / n, g / n, b / n],
 			});
 		}
@@ -470,8 +466,8 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				let mut b = 0.0f32;
 				let mut n = 0.0f32;
 				for p in &self.data[i0..i1] {
-					lo = lo.min(p.amplitude);
-					hi = hi.max(p.amplitude);
+					lo = lo.min(p.min);
+					hi = hi.max(p.max);
 					r += p.color[0];
 					g += p.color[1];
 					b += p.color[2];
@@ -504,7 +500,7 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 		let pos = self.pos();
 
 		let target_beat_width = 128.0 * self.zoom;
-		let samples_per_point = 64.0;
+		let samples_per_point = analysis::WAVEFORM_STRIDE as f32;
 		let pixels_per_point = if self.bpm > 0.0 && self.sample_rate > 0 {
 			let samples_per_beat = (60.0 / self.bpm) * self.sample_rate as f32;
 			let points_per_beat = samples_per_beat / samples_per_point;
