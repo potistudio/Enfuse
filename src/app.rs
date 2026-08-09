@@ -119,7 +119,7 @@ impl Default for App {
 
 		if audio::dummy_scroll_enabled() {
 			eprintln!(
-				"[enfuse] ENFUSE_DUMMY_SCROLL: 60Hz fixed step + waveform-only UI."
+				"[enfuse] ENFUSE_DUMMY_SCROLL: VSync frames + wall-clock playhead + waveform-only UI."
 			);
 			let data = audio::make_dummy_scroll_data();
 			app.decks[0].overview_waveform = build_overview(&data.waveform);
@@ -244,13 +244,10 @@ impl App {
 		let wipe_active = self.decks.iter().any(|state| state.wipe_animating);
 		let bpm_anim_active = self.decks.iter().any(|state| state.bpm_anim < 1.0);
 
-		// Dummy: fixed 60Hz timer (not window::frames) for steady playhead steps.
-		// Normal: VSync frames while playhead / wipe / BPM text are moving.
-		let time_sub = if audio::dummy_scroll_enabled() {
-			iced::time::every(std::time::Duration::from_millis(16)).map(|_| {
-				Message::Tick(std::time::Instant::now())
-			})
-		} else if is_playing || wipe_active || bpm_anim_active {
+		// Dummy and playback both use VSync-aligned frames. A fixed 16ms timer
+		// phase-drifts against the display and reads as scroll 緩急 even when
+		// Tick dt is steady.
+		let time_sub = if is_playing || wipe_active || bpm_anim_active {
 			iced::window::frames().map(Message::Tick)
 		} else {
 			Subscription::none()

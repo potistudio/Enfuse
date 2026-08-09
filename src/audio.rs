@@ -381,12 +381,8 @@ impl Deck {
 	/// (30–100ms+) do not become scroll jumps. Softly tracks the true visual target.
 	pub fn tick_display_playhead(&self, dt: f32) {
 		if dummy_scroll_enabled() {
-			// Pure integrator: identical step every tick → constant scroll even if
-			// wall-clock/VSync jitters. Dummy ticks are paced at 60Hz.
-			let step = self.sample_rate.max(1) as f64 / 60.0;
-			let cur = u64_to_f64(self.display_playhead.load(Ordering::Relaxed));
-			self.display_playhead
-				.store(f64_to_u64(cur + step), Ordering::Relaxed);
+			// Wall-clock position each VSync frame → constant velocity in real time.
+			self.hard_sync_display_playhead();
 			return;
 		}
 
