@@ -90,6 +90,8 @@ pub(super) struct App {
 	frame_dt_n: u32,
 	frame_dt_max: f32,
 	frame_log_at: Option<std::time::Instant>,
+	/// Bumped every dummy tick so iced always invalidates the view.
+	dummy_gen: u64,
 }
 
 impl Default for App {
@@ -112,11 +114,12 @@ impl Default for App {
 			frame_dt_n: 0,
 			frame_dt_max: 0.0,
 			frame_log_at: None,
+			dummy_gen: 0,
 		};
 
 		if audio::dummy_scroll_enabled() {
 			eprintln!(
-				"[enfuse] ENFUSE_DUMMY_SCROLL: wall-clock playhead + normal waveform draw."
+				"[enfuse] ENFUSE_DUMMY_SCROLL: 60Hz fixed step + waveform-only UI."
 			);
 			let data = audio::make_dummy_scroll_data();
 			app.decks[0].overview_waveform = build_overview(&data.waveform);
@@ -241,8 +244,13 @@ impl App {
 		let wipe_active = self.decks.iter().any(|state| state.wipe_animating);
 		let bpm_anim_active = self.decks.iter().any(|state| state.bpm_anim < 1.0);
 
-		// VSync ticks while playhead / wipe / BPM text are moving.
-		let time_sub = if is_playing || wipe_active || bpm_anim_active {
+		// Dummy: fixed 60Hz timer (not window::frames) for steady playhead steps.
+		// Normal: VSync frames while playhead / wipe / BPM text are moving.
+		let time_sub = if audio::dummy_scroll_enabled() {
+			iced::time::every(std::time::Duration::from_millis(16)).map(|_| {
+				Message::Tick(std::time::Instant::now())
+			})
+		} else if is_playing || wipe_active || bpm_anim_active {
 			iced::window::frames().map(Message::Tick)
 		} else {
 			Subscription::none()
@@ -271,6 +279,7 @@ impl App {
 				let dt = raw_dt.clamp(0.0, 0.1);
 				self.last_tick = Some(now);
 				if audio::dummy_scroll_enabled() {
+					self.dummy_gen = self.dummy_gen.wrapping_add(1);
 					let log = std::env::var_os("ENFUSE_FRAME_LOG").is_some();
 					if log {
 						let dt_ms = raw_dt * 1000.0;
@@ -606,6 +615,39 @@ impl App {
 				}
 			})
 			.collect();
+
+		// Dummy: waveform only (still the real wave draw), no browser/mixer/disc.
+		if audio::dummy_scroll_enabled() {
+			let snap = &snaps[0];
+			let state = &self.decks[0];
+			let _ = self.dummy_gen; // ensure view depends on tick counter
+			let waveform: Element<WaveformOutput> = Element::from(
+				Canvas::new(Waveform::new(
+					&state.waveform,
+					snap.display.clone(),
+					snap.bpm,
+					snap.beat_offset,
+					snap.sample_rate,
+					snap.channels,
+					state.zoom_level,
+					true,
+				))
+				.width(Length::Fill)
+				.height(Length::Fixed(120.0)),
+			);
+			return column![
+				text(format!("dummy scroll gen={}", self.dummy_gen))
+					.size(12)
+					.color(Color::from_rgb8(140, 140, 140)),
+				waveform.map(|out| match out {
+					WaveformOutput::Zoom(z) => Message::DeckZoom(0, z),
+					_ => Message::Noop,
+				})
+			]
+			.spacing(8)
+			.padding(16)
+			.into();
+		}
 
 		let build_deck = |id: usize| -> (Element<'_, Message>, Element<'_, Message>, Element<'_, Message>) {
 			let snap = &snaps[id];

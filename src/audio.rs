@@ -380,7 +380,17 @@ impl Deck {
 	/// Advance the on-screen playhead with a per-frame speed cap so UI frame spikes
 	/// (30–100ms+) do not become scroll jumps. Softly tracks the true visual target.
 	pub fn tick_display_playhead(&self, dt: f32) {
-		let playing = self.is_playing || dummy_scroll_enabled();
+		if dummy_scroll_enabled() {
+			// Pure integrator: identical step every tick → constant scroll even if
+			// wall-clock/VSync jitters. Dummy ticks are paced at 60Hz.
+			let step = self.sample_rate.max(1) as f64 / 60.0;
+			let cur = u64_to_f64(self.display_playhead.load(Ordering::Relaxed));
+			self.display_playhead
+				.store(f64_to_u64(cur + step), Ordering::Relaxed);
+			return;
+		}
+
+		let playing = self.is_playing;
 		let target = visual_playhead_frames(
 			&self.visual_anchor,
 			&self.visual_anchor_ns,
