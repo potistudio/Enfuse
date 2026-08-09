@@ -246,19 +246,14 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 			let center_x = width / 2.0;
 			let samples_per_point = analysis::WAVEFORM_STRIDE as f64;
 			let mid_y = height / 2.0;
-			// Snap waveform scroll to whole screen pixels. Subpixel playhead motion
-			// otherwise remaps Nearest texels / aggregate windows every frame and
-			// looks like a few samples flickering in place.
+			let y_scale = (mid_y - 1.0).max(1.0);
 			let scroll_px = current_index * ppp;
-			let scroll_px_q = scroll_px.floor();
-			let current_index_q = scroll_px_q / ppp;
 
 			if ppp >= 1.0 {
-				// Zoomed in: 1px/point strip, Nearest only upscales. Integer X keeps
-				// the screen→texel map stable between pixel steps.
+				// Zoomed in: continuous float blit — even scroll speed, Nearest only upscales.
 				if let Some(handle) = self.strip {
 					let track_px = (count * ppp) as f32;
-					let x = center_x - scroll_px_q as f32;
+					let x = center_x - scroll_px as f32;
 					let img = iced::advanced::image::Image::new(handle.clone())
 						.filter_method(iced::advanced::image::FilterMethod::Nearest)
 						.snap(false);
@@ -268,12 +263,13 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 					);
 				}
 			} else {
-				// Zoomed out: peak-aggregate per screen column in snapped pixel space
-				// so a column's sample set only changes when scroll advances ≥1px.
-				let cols = width.ceil() as usize;
-				let y_scale = (mid_y - 1.0).max(1.0);
+				// Zoomed out: aggregate in integer scroll space (stable sample sets),
+				// then shift by the subpixel fraction so motion stays smooth.
+				let scroll_base = scroll_px.floor();
+				let fract = (scroll_px - scroll_base) as f32;
+				let cols = width.ceil() as usize + 1; // +1 covers the subpixel shift
 				for col in 0..cols {
-					let wf_x0 = scroll_px_q + col as f64 - center_x as f64;
+					let wf_x0 = scroll_base + col as f64 - center_x as f64;
 					let wf_x1 = wf_x0 + 1.0;
 					let i0f = wf_x0 / ppp;
 					let i1f = wf_x1 / ppp;
@@ -289,33 +285,26 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 					let mut lo = f32::INFINITY;
 					let mut hi = f32::NEG_INFINITY;
-					let mut r = 0.0f32;
-					let mut g = 0.0f32;
-					let mut b = 0.0f32;
-					let mut n = 0.0f32;
+					let mut best_color = [0.5f32, 0.5, 0.5];
+					let mut best_amp = -1.0f32;
 					for p in &self.data[i0..i1] {
 						lo = lo.min(p.min);
 						hi = hi.max(p.max);
-						r += p.color[0];
-						g += p.color[1];
-						b += p.color[2];
-						n += 1.0;
+						let amp = p.min.abs().max(p.max.abs());
+						if amp >= best_amp {
+							best_amp = amp;
+							best_color = p.color;
+						}
 					}
-					if n <= 0.0 {
-						continue;
-					}
-					r /= n;
-					g /= n;
-					b /= n;
 
 					let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
 					let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
 					let top = y_top.min(y_bot);
 					let h = (y_bot - y_top).abs().max(1.0);
 					frame.fill_rectangle(
-						Point::new(col as f32, top),
+						Point::new(col as f32 - fract, top),
 						Size::new(1.0, h),
-						Color::from_rgb(r, g, b),
+						Color::from_rgb(best_color[0], best_color[1], best_color[2]),
 					);
 				}
 			}
@@ -332,15 +321,14 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 				let beat_offset_in_points =
 					self.beat_offset as f64 * self.sample_rate as f64 / samples_per_point;
 				let visible_points = (width as f64 / 2.0) / ppp + 2.0;
-				// Lock beat grid to the same snapped scroll as the waveform.
-				let min_index = current_index_q - visible_points;
-				let max_index = current_index_q + visible_points;
+				let min_index = current_index - visible_points;
+				let max_index = current_index + visible_points;
 				let start_beat = ((min_index - beat_offset_in_points) / points_per_beat).ceil() as i32;
 				let end_beat = ((max_index - beat_offset_in_points) / points_per_beat).floor() as i32;
 
 				for beat in start_beat..=end_beat {
 					let beat_index = beat_offset_in_points + beat as f64 * points_per_beat;
-					let x = center_x + ((beat_index - current_index_q) * ppp) as f32;
+					let x = center_x + ((beat_index - current_index) * ppp) as f32;
 					let is_bar = beat.rem_euclid(4) == 0;
 					let (w, color) = if is_bar {
 						(2.0, BAR_GRID_COLOR)
