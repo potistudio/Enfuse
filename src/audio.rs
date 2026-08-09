@@ -377,36 +377,10 @@ impl Deck {
 		self.display_playhead.store(f64_to_u64(target), Ordering::Relaxed);
 	}
 
-	/// Advance the on-screen playhead with a per-frame speed cap so UI frame spikes
-	/// (30–100ms+) do not become scroll jumps. Softly tracks the true visual target.
-	pub fn tick_display_playhead(&self, dt: f32) {
-		if dummy_scroll_enabled() {
-			// Wall-clock position each VSync frame → constant velocity in real time.
-			self.hard_sync_display_playhead();
-			return;
-		}
-
-		let playing = self.is_playing;
-		let target = visual_playhead_frames(
-			&self.visual_anchor,
-			&self.visual_anchor_ns,
-			&self.control_speed,
-			self.sample_rate,
-			playing,
-		);
-		if !playing || self.sample_rate == 0 {
-			self.display_playhead.store(f64_to_u64(target), Ordering::Relaxed);
-			return;
-		}
-
-		let cur = u64_to_f64(self.display_playhead.load(Ordering::Relaxed));
-		let speed = u32_to_f32(self.control_speed.load(Ordering::Relaxed)) as f64;
-		// Never advance more than ~1/45s of audio in a single UI frame.
-		let dt_c = (dt as f64).clamp(0.0, 1.0 / 45.0);
-		let coast = cur + speed * self.sample_rate as f64 * dt_c;
-		const K: f64 = 0.18;
-		let next = coast + K * (target - coast);
-		self.display_playhead.store(f64_to_u64(next), Ordering::Relaxed);
+	/// Snap the on-screen playhead to the wall-clock visual target each VSync frame.
+	/// Soft chase / rate caps turn display refresh jitter into scroll 緩急.
+	pub fn tick_display_playhead(&self, _dt: f32) {
+		self.hard_sync_display_playhead();
 	}
 
 	/// Rebase the visual clock at the current displayed position before a speed change
@@ -649,49 +623,6 @@ pub fn visual_playhead_frames(
 	let speed = u32_to_f32(speed.load(Ordering::Relaxed)) as f64;
 	let latency_frames = speed * sample_rate as f64 * output_latency_secs();
 	(pos - latency_frames).max(0.0)
-}
-
-/// Reseat visual playhead at a device-callback boundary without a sawtooth jump.
-///
-/// Hard-syncing to the sample cursor every buffer makes scroll speed pulse: the UI
-/// extrapolates forward between callbacks, then snaps when the next buffer arrives
-/// early/late — felt as a steady ~BPM-scale 緩急. Keep display continuity and only
-/// partially correct toward the real cursor (PLL-style phase lock).
-fn reanchor_visual_soft(
-	visual_anchor: &AtomicU64,
-	visual_anchor_ns: &AtomicU64,
-	cursor_bits: u64,
-	speed_bits: u32,
-	sample_rate: u32,
-	now_ns: u64,
-) {
-	let actual = u64_to_f64(cursor_bits);
-	let prev_ns = visual_anchor_ns.load(Ordering::Relaxed);
-	if prev_ns == 0 || sample_rate == 0 {
-		visual_anchor.store(cursor_bits, Ordering::Relaxed);
-		visual_anchor_ns.store(now_ns, Ordering::Relaxed);
-		return;
-	}
-
-	let speed = u32_to_f32(speed_bits) as f64;
-	let prev_pos = u64_to_f64(visual_anchor.load(Ordering::Relaxed));
-	let dt = (now_ns.saturating_sub(prev_ns) as f64 * 1e-9).min(0.25);
-	let predicted = prev_pos + speed * sample_rate as f64 * dt;
-	let err = actual - predicted;
-
-	// Seek / underrun / pause: snap. Otherwise nudge gently toward the real cursor.
-	let hard = sample_rate as f64 * 0.1;
-	if err.abs() > hard || speed.abs() < 1e-6 {
-		visual_anchor.store(cursor_bits, Ordering::Relaxed);
-		visual_anchor_ns.store(now_ns, Ordering::Relaxed);
-		return;
-	}
-
-	// Low beta → corrections are inaudible as speed changes; error still decays.
-	const BETA: f64 = 0.08;
-	let target = predicted + BETA * err;
-	visual_anchor.store(f64_to_u64(target), Ordering::Relaxed);
-	visual_anchor_ns.store(now_ns, Ordering::Relaxed);
 }
 
 // --- Biquad Implementation ---
@@ -975,22 +906,16 @@ impl Iterator for ScratchSource {
 	type Item = f32;
 
 	fn next(&mut self) -> Option<Self::Item> {
-		// Check callback gaps once per audio frame (not per interleaved sample) so
-		// we don't call the clock ~channels× more often than needed, and so a brief
-		// mid-buffer preemption can't false-trigger a reanchor.
+		// Do not reseat the visual clock every device buffer. Soft/hard reanchors
+		// from the audio thread modulate extrapolated scroll speed and read as
+		// ~BPM-scale 緩急. The UI keeps a wall-clock visual from the last
+		// play/seek/speed reanchor; only recover after a clear underrun gap.
 		if self.channel_cursor == 0 {
 			let now = mono_ns();
-			// Real device callbacks are typically ≥10ms apart; 2ms was catching
-			// scheduling hiccups inside a buffer and pulsing scroll speed.
-			if self.last_next_ns == 0 || now.saturating_sub(self.last_next_ns) > 8_000_000 {
-				reanchor_visual_soft(
-					&self.visual_anchor,
-					&self.visual_anchor_ns,
-					self.cursor.load(Ordering::Relaxed),
-					self.speed.load(Ordering::Relaxed),
-					self.sample_rate,
-					now,
-				);
+			if self.last_next_ns != 0 && now.saturating_sub(self.last_next_ns) > 50_000_000 {
+				self.visual_anchor
+					.store(self.cursor.load(Ordering::Relaxed), Ordering::Relaxed);
+				self.visual_anchor_ns.store(now, Ordering::Relaxed);
 			}
 			self.last_next_ns = now;
 		}
