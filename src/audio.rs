@@ -520,17 +520,46 @@ pub fn visual_playhead_frames(
 	(pos - latency_frames).max(0.0)
 }
 
-/// Reseat visual playhead at the start of a device callback.
+/// Reseat visual playhead at a device-callback boundary without a sawtooth jump.
 ///
-/// Anchor to the true sample cursor with a fresh timestamp so UI extrapolation
-/// stays phase-locked to audio without free-running drift.
-fn reanchor_visual_at_callback(
+/// Hard-syncing to the sample cursor every buffer makes scroll speed pulse: the UI
+/// extrapolates forward between callbacks, then snaps when the next buffer arrives
+/// early/late — felt as a steady ~BPM-scale 緩急. Keep display continuity and only
+/// partially correct toward the real cursor (PLL-style phase lock).
+fn reanchor_visual_soft(
 	visual_anchor: &AtomicU64,
 	visual_anchor_ns: &AtomicU64,
 	cursor_bits: u64,
+	speed_bits: u32,
+	sample_rate: u32,
 	now_ns: u64,
 ) {
-	visual_anchor.store(cursor_bits, Ordering::Relaxed);
+	let actual = u64_to_f64(cursor_bits);
+	let prev_ns = visual_anchor_ns.load(Ordering::Relaxed);
+	if prev_ns == 0 || sample_rate == 0 {
+		visual_anchor.store(cursor_bits, Ordering::Relaxed);
+		visual_anchor_ns.store(now_ns, Ordering::Relaxed);
+		return;
+	}
+
+	let speed = u32_to_f32(speed_bits) as f64;
+	let prev_pos = u64_to_f64(visual_anchor.load(Ordering::Relaxed));
+	let dt = (now_ns.saturating_sub(prev_ns) as f64 * 1e-9).min(0.25);
+	let predicted = prev_pos + speed * sample_rate as f64 * dt;
+	let err = actual - predicted;
+
+	// Seek / underrun / pause: snap. Otherwise nudge gently toward the real cursor.
+	let hard = sample_rate as f64 * 0.1;
+	if err.abs() > hard || speed.abs() < 1e-6 {
+		visual_anchor.store(cursor_bits, Ordering::Relaxed);
+		visual_anchor_ns.store(now_ns, Ordering::Relaxed);
+		return;
+	}
+
+	// Low beta → corrections are inaudible as speed changes; error still decays.
+	const BETA: f64 = 0.08;
+	let target = predicted + BETA * err;
+	visual_anchor.store(f64_to_u64(target), Ordering::Relaxed);
 	visual_anchor_ns.store(now_ns, Ordering::Relaxed);
 }
 
@@ -815,17 +844,25 @@ impl Iterator for ScratchSource {
 	type Item = f32;
 
 	fn next(&mut self) -> Option<Self::Item> {
-		let now = mono_ns();
-		// New audio callback if next() hasn't been called for ~2ms.
-		if self.last_next_ns == 0 || now.saturating_sub(self.last_next_ns) > 2_000_000 {
-			reanchor_visual_at_callback(
-				&self.visual_anchor,
-				&self.visual_anchor_ns,
-				self.cursor.load(Ordering::Relaxed),
-				now,
-			);
+		// Check callback gaps once per audio frame (not per interleaved sample) so
+		// we don't call the clock ~channels× more often than needed, and so a brief
+		// mid-buffer preemption can't false-trigger a reanchor.
+		if self.channel_cursor == 0 {
+			let now = mono_ns();
+			// Real device callbacks are typically ≥10ms apart; 2ms was catching
+			// scheduling hiccups inside a buffer and pulsing scroll speed.
+			if self.last_next_ns == 0 || now.saturating_sub(self.last_next_ns) > 8_000_000 {
+				reanchor_visual_soft(
+					&self.visual_anchor,
+					&self.visual_anchor_ns,
+					self.cursor.load(Ordering::Relaxed),
+					self.speed.load(Ordering::Relaxed),
+					self.sample_rate,
+					now,
+				);
+			}
+			self.last_next_ns = now;
 		}
-		self.last_next_ns = now;
 
 		let pos_bits = self.cursor.load(Ordering::Relaxed);
 		let pos = u64_to_f64(pos_bits);
