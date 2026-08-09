@@ -582,7 +582,6 @@ impl App {
 					snap.anchor_ns.clone(),
 					snap.speed.clone(),
 					snap.duration_frames,
-					snap.bpm,
 					snap.sample_rate,
 					snap.channels,
 					state.zoom_level,
