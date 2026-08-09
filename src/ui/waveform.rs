@@ -47,6 +47,8 @@ fn playhead_ratio(
 
 /// One texel per analysis point. Bake on track load — never on zoom — so wheel
 /// zoom cannot stall the UI or flash a blank frame while a new texture uploads.
+/// Draws an oscilloscope-style wave (signed sample → y), connecting consecutive
+/// points so the strip reads as a continuous wave instead of mirrored volume bars.
 pub fn rasterize_waveform_strip(
 	data: &[analysis::WaveformPoint],
 ) -> Option<iced::widget::image::Handle> {
@@ -62,21 +64,34 @@ pub fn rasterize_waveform_strip(
 		px[3] = 51;
 	}
 
+	let sample_y = |amp: f32| -> f32 {
+		(mid_y - amp.clamp(-1.0, 1.0) * (mid_y - 1.0)).clamp(0.0, (height - 1) as f32)
+	};
+
+	let mut prev_y = sample_y(data[0].amplitude);
 	for (x, p) in data.iter().enumerate() {
-		let amp = (p.amplitude * mid_y).max(1.0);
-		let y0 = ((mid_y - amp).floor() as i32).clamp(0, height as i32 - 1) as u32;
-		let y1 = ((mid_y + amp).ceil() as i32).clamp(0, height as i32) as u32;
+		let y = sample_y(p.amplitude);
+		// Vertical span from previous sample to this one → continuous wave.
+		let mut y0 = prev_y.min(y).floor() as i32;
+		let mut y1 = prev_y.max(y).ceil() as i32;
+		// Keep a 2px stroke so flat/near-silent segments stay visible.
+		if y1 <= y0 {
+			y1 = y0 + 1;
+		}
+		y0 = y0.clamp(0, height as i32 - 1);
+		y1 = y1.clamp(y0, height as i32 - 1);
 		let ru = (p.color[0] * 255.0).clamp(0.0, 255.0) as u8;
 		let gu = (p.color[1] * 255.0).clamp(0.0, 255.0) as u8;
 		let bu = (p.color[2] * 255.0).clamp(0.0, 255.0) as u8;
 		let x = x as u32;
-		for y in y0..y1 {
-			let idx = ((y * width + x) * 4) as usize;
+		for py in y0..=y1 {
+			let idx = ((py as u32 * width + x) * 4) as usize;
 			pixels[idx] = ru;
 			pixels[idx + 1] = gu;
 			pixels[idx + 2] = bu;
 			pixels[idx + 3] = 255;
 		}
+		prev_y = y;
 	}
 
 	Some(iced::widget::image::Handle::from_rgba(width, height, pixels))
@@ -308,13 +323,16 @@ pub fn build_overview(data: &[analysis::WaveformPoint]) -> Vec<analysis::Wavefor
 	for i in 0..OVERVIEW_POINTS {
 		let i0 = i * data.len() / OVERVIEW_POINTS;
 		let i1 = ((i + 1) * data.len() / OVERVIEW_POINTS).max(i0 + 1);
+		// Keep the signed peak (max |sample|) so the overview stays a wave, not |amp|.
 		let mut peak = 0.0f32;
 		let mut r = 0.0f32;
 		let mut g = 0.0f32;
 		let mut b = 0.0f32;
 		let mut n = 0.0f32;
 		for p in &data[i0..i1] {
-			peak = peak.max(p.amplitude);
+			if p.amplitude.abs() > peak.abs() {
+				peak = p.amplitude;
+			}
 			r += p.color[0];
 			g += p.color[1];
 			b += p.color[2];
@@ -437,6 +455,7 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 
 			let cols = width.ceil() as usize;
 			let mid_y = height / 2.0;
+			let scale = height * 0.45;
 
 			for col in 0..cols {
 				let t0 = col as f32 / cols as f32;
@@ -444,13 +463,15 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				let i0 = ((t0 * count as f32) as usize).min(count - 1);
 				let i1 = ((t1 * count as f32) as usize).min(count).max(i0 + 1);
 
-				let mut peak = 0.0f32;
+				let mut lo = f32::INFINITY;
+				let mut hi = f32::NEG_INFINITY;
 				let mut r = 0.0f32;
 				let mut g = 0.0f32;
 				let mut b = 0.0f32;
 				let mut n = 0.0f32;
 				for p in &self.data[i0..i1] {
-					peak = peak.max(p.amplitude);
+					lo = lo.min(p.amplitude);
+					hi = hi.max(p.amplitude);
 					r += p.color[0];
 					g += p.color[1];
 					b += p.color[2];
@@ -463,10 +484,14 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 				g /= n;
 				b /= n;
 
-				let amp = (peak * (height * 0.45)).max(0.5);
+				// Min–max span per column: signed wave envelope, not mirrored volume bars.
+				let y_hi = mid_y - hi * scale;
+				let y_lo = mid_y - lo * scale;
+				let top = y_hi.min(y_lo);
+				let h = (y_hi - y_lo).abs().max(1.0);
 				frame.fill_rectangle(
-					Point::new(col as f32, mid_y - amp),
-					Size::new(1.0, amp * 2.0),
+					Point::new(col as f32, top),
+					Size::new(1.0, h),
 					Color::from_rgb(r, g, b),
 				);
 			}
