@@ -69,7 +69,6 @@ pub struct Waveform<'a> {
 	anchor: Arc<AtomicU64>,
 	anchor_ns: Arc<AtomicU64>,
 	speed: Arc<AtomicU32>,
-	duration_frames: f64,
 	bpm: f32,
 	beat_offset: f32,
 	sample_rate: u32,
@@ -84,7 +83,6 @@ impl<'a> Waveform<'a> {
 		anchor: Arc<AtomicU64>,
 		anchor_ns: Arc<AtomicU64>,
 		speed: Arc<AtomicU32>,
-		duration_frames: f64,
 		bpm: f32,
 		beat_offset: f32,
 		sample_rate: u32,
@@ -97,7 +95,6 @@ impl<'a> Waveform<'a> {
 			anchor,
 			anchor_ns,
 			speed,
-			duration_frames,
 			bpm,
 			beat_offset,
 			sample_rate,
@@ -107,15 +104,14 @@ impl<'a> Waveform<'a> {
 		}
 	}
 
-	fn pos(&self) -> f64 {
-		playhead_ratio(
+	fn playhead_index(&self) -> f64 {
+		visual_playhead_frames(
 			&self.anchor,
 			&self.anchor_ns,
 			&self.speed,
 			self.sample_rate,
 			self.is_playing,
-			self.duration_frames,
-		)
+		) / frames_per_point(self.channels)
 	}
 
 	fn pixels_per_point(&self) -> f64 {
@@ -205,53 +201,71 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 
 		if !self.data.is_empty() && ppp > 0.0 && width > 0.0 && height > 0.0 {
 			let count = self.data.len() as f64;
-			let current_index = self.pos() * count;
+			let current_index = self.playhead_index();
 			let center_x = width / 2.0;
 			let frames_per_point = frames_per_point(self.channels);
 			let mid_y = height / 2.0;
 			let y_scale = (mid_y - 1.0).max(1.0);
-			let data_step = 1.0 / ppp;
-			let cols = width.ceil().max(1.0) as u32;
 
-			// Per-column rects — no per-frame GPU texture upload (that stalled ~every few 100ms).
-			for col in 0..cols {
-				let index_f = current_index + (col as f64 + 0.5 - center_x as f64) / ppp;
-				if index_f < 0.0 || index_f >= count {
-					continue;
+			if ppp >= 1.0 {
+				// Zoomed in: one bar per point at continuous X (no column quantization drift).
+				let half = width as f64 * 0.5;
+				let i_first = ((current_index - half / ppp).floor() as i64).max(0) as usize;
+				let i_last = ((current_index + half / ppp).ceil() as usize).min(self.data.len());
+				let bar_w = ppp as f32;
+				for i in i_first..i_last {
+					let p = &self.data[i];
+					let x = center_x + ((i as f64 - current_index) * ppp) as f32;
+					let y_top = (mid_y - p.max.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+					let y_bot = (mid_y - p.min.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+					let top = y_top.min(y_bot);
+					let h = (y_bot - y_top).abs().max(1.0);
+					frame.fill_rectangle(
+						Point::new(x, top),
+						Size::new(bar_w.max(1.0), h),
+						Color::from_rgb(p.color[0], p.color[1], p.color[2]),
+					);
 				}
-				let i0 = index_f.floor().max(0.0) as usize;
-				let i1 = (index_f + data_step)
-					.ceil()
-					.min(count)
-					.max(i0 as f64 + 1.0) as usize;
-				let i1 = i1.min(self.data.len());
-				if i0 >= i1 {
-					continue;
-				}
-
-				let mut lo = f32::INFINITY;
-				let mut hi = f32::NEG_INFINITY;
-				let mut best_color = [0.5f32, 0.5, 0.5];
-				let mut best_amp = -1.0f32;
-				for p in &self.data[i0..i1] {
-					lo = lo.min(p.min);
-					hi = hi.max(p.max);
-					let amp = p.min.abs().max(p.max.abs());
-					if amp >= best_amp {
-						best_amp = amp;
-						best_color = p.color;
+			} else {
+				// Zoomed out: peak-aggregate per screen column; window centered on pixel time.
+				let data_step = 1.0 / ppp;
+				let cols = width.ceil().max(1.0) as u32;
+				for col in 0..cols {
+					let index_center = current_index + (col as f64 + 0.5 - center_x as f64) / ppp;
+					let i0 = (index_center - data_step * 0.5).floor().max(0.0) as usize;
+					let i1 = (index_center + data_step * 0.5)
+						.ceil()
+						.min(count)
+						.max(i0 as f64 + 1.0) as usize;
+					let i1 = i1.min(self.data.len());
+					if i0 >= i1 {
+						continue;
 					}
-				}
 
-				let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
-				let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
-				let top = y_top.min(y_bot);
-				let h = (y_bot - y_top).abs().max(1.0);
-				frame.fill_rectangle(
-					Point::new(col as f32, top),
-					Size::new(1.0, h),
-					Color::from_rgb(best_color[0], best_color[1], best_color[2]),
-				);
+					let mut lo = f32::INFINITY;
+					let mut hi = f32::NEG_INFINITY;
+					let mut best_color = [0.5f32, 0.5, 0.5];
+					let mut best_amp = -1.0f32;
+					for p in &self.data[i0..i1] {
+						lo = lo.min(p.min);
+						hi = hi.max(p.max);
+						let amp = p.min.abs().max(p.max.abs());
+						if amp >= best_amp {
+							best_amp = amp;
+							best_color = p.color;
+						}
+					}
+
+					let y_top = (mid_y - hi.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+					let y_bot = (mid_y - lo.clamp(-1.0, 1.0) * y_scale).clamp(0.0, height - 1.0);
+					let top = y_top.min(y_bot);
+					let h = (y_bot - y_top).abs().max(1.0);
+					frame.fill_rectangle(
+						Point::new(col as f32, top),
+						Size::new(1.0, h),
+						Color::from_rgb(best_color[0], best_color[1], best_color[2]),
+					);
+				}
 			}
 
 			frame.fill_rectangle(

@@ -232,6 +232,8 @@ impl Deck {
 				let scratch_source = ScratchSource::new(
 					self.samples.clone(),
 					self.control_cursor.clone(),
+					self.visual_anchor.clone(),
+					self.visual_anchor_ns.clone(),
 					self.control_speed.clone(),
 					self.channels,
 					self.sample_rate,
@@ -457,9 +459,8 @@ fn mono_ns() -> u64 {
 	START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
-/// Playhead for drawing. Audio only advances the sample cursor inside the device
-/// callback (often a large buffer), so UI extrapolates from the last explicit
-/// reanchor (play / seek / speed change) using the wall clock.
+/// Playhead for drawing. Extrapolates from the latest audio-callback reseat so
+/// wall-clock drift cannot accumulate (visible as a growing offset when zoomed).
 pub fn visual_playhead_frames(
 	anchor: &AtomicU64,
 	anchor_ns: &AtomicU64,
@@ -475,9 +476,23 @@ pub fn visual_playhead_frames(
 	if t0 == 0 {
 		return pos;
 	}
-	let dt = mono_ns().saturating_sub(t0) as f64 * 1e-9;
+	let dt = (mono_ns().saturating_sub(t0) as f64 * 1e-9).min(0.25);
 	let speed = u32_to_f32(speed.load(Ordering::Relaxed)) as f64;
 	pos + speed * sample_rate as f64 * dt
+}
+
+/// Reseat visual playhead at the start of a device callback.
+///
+/// Anchor to the true sample cursor with a fresh timestamp so UI extrapolation
+/// stays phase-locked to audio without free-running drift.
+fn reanchor_visual_at_callback(
+	visual_anchor: &AtomicU64,
+	visual_anchor_ns: &AtomicU64,
+	cursor_bits: u64,
+	now_ns: u64,
+) {
+	visual_anchor.store(cursor_bits, Ordering::Relaxed);
+	visual_anchor_ns.store(now_ns, Ordering::Relaxed);
 }
 
 // --- Biquad Implementation ---
@@ -722,17 +737,23 @@ where
 pub struct ScratchSource {
 	samples: Arc<Vec<f32>>,
 	cursor: Arc<AtomicU64>, // f64 index
-	speed: Arc<AtomicU32>,  // f32 speed
+	visual_anchor: Arc<AtomicU64>,
+	visual_anchor_ns: Arc<AtomicU64>,
+	speed: Arc<AtomicU32>, // f32 speed
 	channels: u16,
 	sample_rate: u32,
 	// Internal iteration state
 	channel_cursor: usize,
+	/// Detects a new device callback (gap between next() bursts).
+	last_next_ns: u64,
 }
 
 impl ScratchSource {
 	pub fn new(
 		samples: Arc<Vec<f32>>,
 		cursor: Arc<AtomicU64>,
+		visual_anchor: Arc<AtomicU64>,
+		visual_anchor_ns: Arc<AtomicU64>,
 		speed: Arc<AtomicU32>,
 		channels: u16,
 		sample_rate: u32,
@@ -740,10 +761,13 @@ impl ScratchSource {
 		Self {
 			samples,
 			cursor,
+			visual_anchor,
+			visual_anchor_ns,
 			speed,
 			channels,
 			sample_rate,
 			channel_cursor: 0,
+			last_next_ns: 0,
 		}
 	}
 }
@@ -752,6 +776,18 @@ impl Iterator for ScratchSource {
 	type Item = f32;
 
 	fn next(&mut self) -> Option<Self::Item> {
+		let now = mono_ns();
+		// New audio callback if next() hasn't been called for ~2ms.
+		if self.last_next_ns == 0 || now.saturating_sub(self.last_next_ns) > 2_000_000 {
+			reanchor_visual_at_callback(
+				&self.visual_anchor,
+				&self.visual_anchor_ns,
+				self.cursor.load(Ordering::Relaxed),
+				now,
+			);
+		}
+		self.last_next_ns = now;
+
 		let pos_bits = self.cursor.load(Ordering::Relaxed);
 		let pos = u64_to_f64(pos_bits);
 		let max_frame = (self.samples.len() / self.channels as usize) as f64 - 1.0;

@@ -555,7 +555,6 @@ impl App {
 					snap.anchor.clone(),
 					snap.anchor_ns.clone(),
 					snap.speed.clone(),
-					snap.duration_frames,
 					snap.bpm,
 					snap.beat_offset,
 					snap.sample_rate,
