@@ -18,7 +18,6 @@ use crate::ui::waveform::{OverviewWaveform, Waveform, WaveformOutput, build_over
 use crate::ui::wipe::WipeOverlay;
 
 const WIPE_DURATION_SECS: f32 = 0.5;
-const TICK_MS: u64 = 16;
 const BPM_ANIM_DURATION_SECS: f32 = 0.35;
 
 struct DeckState {
@@ -229,7 +228,8 @@ impl App {
 		let bpm_anim_active = self.decks.iter().any(|state| state.bpm_anim < 1.0);
 
 		let time_sub = if is_playing || wipe_active || bpm_anim_active {
-			iced::time::every(std::time::Duration::from_millis(TICK_MS)).map(Message::Tick)
+			// VSync-aligned frames — time::every(16ms) judders against the display.
+			iced::window::frames().map(Message::Tick)
 		} else {
 			Subscription::none()
 		};
@@ -247,21 +247,23 @@ impl App {
 	pub(super) fn update(&mut self, message: Message) -> Task<Message> {
 		match message {
 			Message::Tick(now) => {
-				if let Some(prev) = self.last_tick {
-					let dt = now.duration_since(prev).as_secs_f32();
-					if dt > 0.0001 {
-						let inst = 1.0 / dt;
-						self.fps = if self.fps <= 0.0 {
-							inst
-						} else {
-							self.fps * 0.85 + inst * 0.15
-						};
-					}
+				let dt = if let Some(prev) = self.last_tick {
+					now.duration_since(prev).as_secs_f32().clamp(0.0, 0.1)
+				} else {
+					1.0 / 60.0
+				};
+				if dt > 0.0001 {
+					let inst = 1.0 / dt;
+					self.fps = if self.fps <= 0.0 {
+						inst
+					} else {
+						self.fps * 0.85 + inst * 0.15
+					};
 				}
 				self.last_tick = Some(now);
-				self.tick_wipe();
+				self.tick_wipe(dt);
 				self.tick_spectrum();
-				self.tick_bpm_anim();
+				self.tick_bpm_anim(dt);
 				for deck in &self.audio_engine.decks {
 					deck.lock().unwrap().tick_metronome();
 				}
@@ -521,8 +523,8 @@ impl App {
 		}
 	}
 
-	fn tick_bpm_anim(&mut self) {
-		let step = TICK_MS as f32 / 1000.0 / BPM_ANIM_DURATION_SECS;
+	fn tick_bpm_anim(&mut self, dt: f32) {
+		let step = dt / BPM_ANIM_DURATION_SECS;
 		for state in &mut self.decks {
 			if state.bpm_anim < 1.0 {
 				state.bpm_anim = (state.bpm_anim + step).min(1.0);
@@ -530,8 +532,7 @@ impl App {
 		}
 	}
 
-	fn tick_wipe(&mut self) {
-		let dt = TICK_MS as f32 / 1000.0;
+	fn tick_wipe(&mut self, dt: f32) {
 		for state in &mut self.decks {
 			if state.wipe_animating {
 				state.wipe_progress += dt / WIPE_DURATION_SECS;
@@ -607,6 +608,7 @@ impl App {
 					deck.beat_offset,
 					44100,
 					state.zoom_level,
+					deck.is_playing,
 				))
 				.width(Length::Fill)
 				.height(Length::Fixed(100.0)),
@@ -740,7 +742,7 @@ impl App {
 
 		let main_ui = column![
 			row![
-				text(format!("{:.0} FPS", self.fps))
+				text(format!("{:.0} Hz", self.fps))
 					.size(12)
 					.color(Color::from_rgb8(140, 140, 140)),
 			]

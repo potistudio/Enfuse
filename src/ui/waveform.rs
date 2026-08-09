@@ -101,6 +101,7 @@ pub struct Waveform<'a> {
 	beat_offset: f32,
 	sample_rate: u32,
 	zoom: f32,
+	is_playing: bool,
 }
 
 impl<'a> Waveform<'a> {
@@ -112,6 +113,7 @@ impl<'a> Waveform<'a> {
 		beat_offset: f32,
 		sample_rate: u32,
 		zoom: f32,
+		is_playing: bool,
 	) -> Self {
 		Self {
 			data_len,
@@ -121,6 +123,7 @@ impl<'a> Waveform<'a> {
 			beat_offset,
 			sample_rate,
 			zoom,
+			is_playing,
 		}
 	}
 }
@@ -138,6 +141,10 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		let cursor_position = cursor.position_in(bounds)?;
 
 		match event {
+			// Keep the vsync redraw loop alive while the playhead is moving.
+			canvas::Event::Window(iced::window::Event::RedrawRequested(_)) if self.is_playing => {
+				Some(canvas::Action::request_redraw())
+			}
 			canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
 				match delta {
 					mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => {
@@ -242,9 +249,12 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 				if let Some(handle) = self.image {
 					let track_px = count * pixels_per_point;
 					let x = center_x - current_index * pixels_per_point;
+					let img = iced::advanced::image::Image::new(handle.clone())
+						.filter_method(iced::advanced::image::FilterMethod::Linear)
+						.snap(false);
 					frame.draw_image(
 						Rectangle::new(Point::new(x, 0.0), Size::new(track_px, height)),
-						handle,
+						img,
 					);
 				}
 

@@ -11,6 +11,7 @@ pub struct RotatingDisc<'a> {
 	bpm_prev: f32,
 	bpm: f32,
 	bpm_anim: f32, // 0.0(切替直後) -> 1.0(表示確定)
+	is_playing: bool,
 	cache: &'a Cache,
 }
 
@@ -20,7 +21,7 @@ impl<'a> RotatingDisc<'a> {
 		bpm_prev: f32,
 		bpm: f32,
 		bpm_anim: f32,
-		_is_playing: bool,
+		is_playing: bool,
 		cache: &'a Cache,
 	) -> Self {
 		Self {
@@ -28,6 +29,7 @@ impl<'a> RotatingDisc<'a> {
 			bpm_prev,
 			bpm,
 			bpm_anim,
+			is_playing,
 			cache,
 		}
 	}
@@ -35,6 +37,25 @@ impl<'a> RotatingDisc<'a> {
 
 impl<'a> canvas::Program<()> for RotatingDisc<'a> {
 	type State = ();
+
+	fn update(
+		&self,
+		_state: &mut Self::State,
+		event: &canvas::Event,
+		_bounds: Rectangle,
+		_cursor: mouse::Cursor,
+	) -> Option<canvas::Action<()>> {
+		if matches!(
+			event,
+			canvas::Event::Window(iced::window::Event::RedrawRequested(_))
+		) {
+			// Markers spin while playing / during BPM anim — keep vsync loop alive.
+			if self.is_playing || self.bpm_anim < 1.0 {
+				return Some(canvas::Action::request_redraw());
+			}
+		}
+		None
+	}
 
 	fn draw(
 		&self,
