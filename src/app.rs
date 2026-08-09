@@ -15,7 +15,7 @@ use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
 use crate::ui::spectrum::Spectrum;
 use crate::ui::waveform::{
-	OverviewWaveform, Waveform, WaveformOutput, build_overview, rasterize_waveform_strip,
+	OverviewWaveform, Waveform, WaveformOutput, build_overview,
 };
 use crate::ui::wipe::WipeOverlay;
 
@@ -28,8 +28,7 @@ struct DeckState {
 	progress: f32,
 	spectrum_buf: VecDeque<f32>,
 	overview_cache: Cache,
-	waveform_len: usize,
-	waveform_image: Option<iced::widget::image::Handle>,
+	waveform: Vec<analysis::WaveformPoint>,
 	overview_waveform: Vec<analysis::WaveformPoint>,
 	zoom_level: f32,
 
@@ -56,8 +55,7 @@ impl Default for DeckState {
 			progress: 0.0,
 			spectrum_buf: VecDeque::with_capacity(2048),
 			overview_cache: Cache::default(),
-			waveform_len: 0,
-			waveform_image: None,
+			waveform: Vec::new(),
 			overview_waveform: Vec::new(),
 			zoom_level: 1.0,
 
@@ -312,18 +310,16 @@ impl App {
 				self.decks[id].loading = None;
 				match result {
 					Ok(data) => {
-						self.decks[id].waveform_image = rasterize_waveform_strip(&data.waveform);
 						self.decks[id].overview_waveform = build_overview(&data.waveform);
-						self.decks[id].waveform_len = data.waveform.len();
+						self.decks[id].waveform = data.waveform.clone();
 						self.decks[id].overview_cache.clear();
 						let mut deck = self.audio_engine.decks[id].lock().unwrap();
 						deck.load_data(data);
 						deck.play();
 					}
 					Err(e) => {
-						self.decks[id].waveform_image = None;
+						self.decks[id].waveform.clear();
 						self.decks[id].overview_waveform.clear();
-						self.decks[id].waveform_len = 0;
 						self.decks[id].overview_cache.clear();
 						log::error!("Error loading track {}: {}", id, e);
 					}
@@ -613,8 +609,7 @@ impl App {
 
 			let waveform: Element<WaveformOutput> = Element::from(
 				Canvas::new(Waveform::new(
-					state.waveform_image.as_ref(),
-					state.waveform_len,
+					&state.waveform,
 					snap.anchor.clone(),
 					snap.anchor_ns.clone(),
 					snap.speed.clone(),
@@ -639,7 +634,7 @@ impl App {
 			let overview: Element<WaveformOutput> = Element::from(
 				Canvas::new(OverviewWaveform::new(
 					&state.overview_waveform,
-					state.waveform_len,
+					state.waveform.len(),
 					snap.anchor.clone(),
 					snap.anchor_ns.clone(),
 					snap.speed.clone(),
