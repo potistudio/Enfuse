@@ -161,13 +161,6 @@ impl<'a> canvas::Program<WaveformOutput> for Waveform<'a> {
 		bounds: Rectangle,
 		cursor: mouse::Cursor,
 	) -> Option<canvas::Action<WaveformOutput>> {
-		match event {
-			canvas::Event::Window(iced::window::Event::RedrawRequested(_)) if self.is_playing => {
-				return Some(canvas::Action::request_redraw());
-			}
-			_ => {}
-		}
-
 		let cursor_position = cursor.position_in(bounds)?;
 
 		match event {
@@ -391,14 +384,6 @@ impl<'a> canvas::Program<WaveformOutput> for OverviewWaveform<'a> {
 		bounds: Rectangle,
 		cursor: mouse::Cursor,
 	) -> Option<canvas::Action<WaveformOutput>> {
-		if matches!(
-			event,
-			canvas::Event::Window(iced::window::Event::RedrawRequested(_))
-		) && self.is_playing
-		{
-			return Some(canvas::Action::request_redraw());
-		}
-
 		match event {
 			canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
 				let pos = Self::seek_at(bounds, cursor)?;

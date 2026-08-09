@@ -67,23 +67,6 @@ impl<'a> RotatingDisc<'a> {
 impl<'a> canvas::Program<()> for RotatingDisc<'a> {
 	type State = ();
 
-	fn update(
-		&self,
-		_state: &mut Self::State,
-		event: &canvas::Event,
-		_bounds: Rectangle,
-		_cursor: mouse::Cursor,
-	) -> Option<canvas::Action<()>> {
-		if matches!(
-			event,
-			canvas::Event::Window(iced::window::Event::RedrawRequested(_))
-		) && (self.is_playing || self.bpm_anim < 1.0)
-		{
-			return Some(canvas::Action::request_redraw());
-		}
-		None
-	}
-
 	fn draw(
 		&self,
 		_state: &Self::State,

@@ -227,8 +227,7 @@ impl App {
 		let wipe_active = self.decks.iter().any(|state| state.wipe_animating);
 		let bpm_anim_active = self.decks.iter().any(|state| state.bpm_anim < 1.0);
 
-		// VSync ticks while anything animated is moving. Playhead canvases also
-		// self-request redraw; frames keep the present paced to the display.
+		// VSync ticks while playhead / wipe / BPM text are moving.
 		let time_sub = if is_playing || wipe_active || bpm_anim_active {
 			iced::window::frames().map(Message::Tick)
 		} else {
