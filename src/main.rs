@@ -4,6 +4,7 @@ mod audio;
 mod beatnet;
 mod library;
 mod midi;
+mod theme;
 mod ui;
 
 use app::App;

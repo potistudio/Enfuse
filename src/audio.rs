@@ -214,6 +214,11 @@ pub struct Deck {
 	// Metronome
 	pub metronome_enabled: bool,
 	last_beat_index: i32,
+
+	/// Temporary cue point (sample frames), CDJ-style.
+	pub cue_frame: f64,
+	/// True while CUE is held for audition (play-while-held).
+	cue_auditioning: bool,
 }
 
 impl Deck {
@@ -242,6 +247,8 @@ impl Deck {
 			high: Arc::new(AtomicU32::new(f32_to_u32(0.0))),
 			metronome_enabled: false,
 			last_beat_index: -1,
+			cue_frame: 0.0,
+			cue_auditioning: false,
 		}
 	}
 
@@ -257,6 +264,8 @@ impl Deck {
 
 		// Reset Cursor
 		self.store_cursor(0.0);
+		self.cue_frame = 0.0;
+		self.cue_auditioning = false;
 
 		self.stop(); // Stop any previous playback
 	}
@@ -314,6 +323,7 @@ impl Deck {
 			player.pause();
 		}
 		self.is_playing = false;
+		self.cue_auditioning = false;
 		self.hard_sync_display_playhead();
 	}
 
@@ -323,7 +333,68 @@ impl Deck {
 		}
 		self.player = None;
 		self.is_playing = false;
+		self.cue_auditioning = false;
 		self.store_cursor(0.0);
+	}
+
+	/// Clear cue-audition state so a subsequent CUE release won't pause.
+	/// Call when PLAY is pressed during a cue hold (CDJ: play continues after release).
+	pub fn clear_cue_audition(&mut self) {
+		self.cue_auditioning = false;
+	}
+
+	pub fn is_cue_auditioning(&self) -> bool {
+		self.cue_auditioning
+	}
+
+	fn cursor_frames(&self) -> f64 {
+		u64_to_f64(self.control_cursor.load(Ordering::Relaxed))
+	}
+
+	fn at_cue(&self) -> bool {
+		const EPS_FRAMES: f64 = 64.0;
+		(self.cursor_frames() - self.cue_frame).abs() <= EPS_FRAMES
+	}
+
+	fn seek_to_cue(&mut self) {
+		if self.sample_rate == 0 {
+			return;
+		}
+		let secs = self.cue_frame / self.sample_rate as f64;
+		self.seek_to(Duration::from_secs_f64(secs.max(0.0)));
+	}
+
+	/// CDJ temporary cue — press.
+	/// Playing: return to cue and pause.
+	/// Paused: set cue if playhead moved, then audition (play while held).
+	pub fn cue_press(&mut self) {
+		if self.samples.is_empty() {
+			return;
+		}
+
+		if self.is_playing && !self.cue_auditioning {
+			self.pause();
+			self.seek_to_cue();
+			return;
+		}
+
+		if !self.is_playing {
+			if !self.at_cue() {
+				self.cue_frame = self.cursor_frames();
+			}
+			self.cue_auditioning = true;
+			self.play();
+		}
+	}
+
+	/// CDJ temporary cue — release after audition returns to cue and pauses.
+	pub fn cue_release(&mut self) {
+		if !self.cue_auditioning {
+			return;
+		}
+		self.cue_auditioning = false;
+		self.pause();
+		self.seek_to_cue();
 	}
 
 	pub fn set_volume(&mut self, volume: f32) {
@@ -550,7 +621,7 @@ pub fn make_dummy_scroll_data() -> DeckData {
 		waveform.push(analysis::WaveformPoint {
 			min: -amp,
 			max: amp,
-			color: [0.35, 0.75, 0.95],
+			color: crate::theme::spectral_rgb(0.75),
 		});
 	}
 

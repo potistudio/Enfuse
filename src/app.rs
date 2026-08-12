@@ -1,7 +1,9 @@
 use iced::futures::SinkExt;
 use iced::widget::canvas::{Cache, Canvas};
-use iced::widget::{button, column, container, progress_bar, row, slider, stack, text, vertical_slider};
-use iced::{Color, Element, Length, Subscription, Task, Theme};
+use iced::widget::{
+	button, column, container, mouse_area, progress_bar, row, slider, stack, text, vertical_slider,
+};
+use iced::{Element, Length, Subscription, Task, Theme};
 use std::path::PathBuf;
 
 use crate::analysis;
@@ -10,6 +12,7 @@ use crate::library::{self, Library, Track};
 use crate::ui::browser::{self, BrowserView};
 use crate::ui::disc::RotatingDisc;
 use crate::ui::knob::Knob;
+use crate::theme;
 use crate::ui::waveform::{
 	OverviewWaveform, Waveform, WaveformOutput, build_overview,
 };
@@ -140,6 +143,9 @@ pub(super) enum Message {
 	Noop,
 	DeckPlay(usize),
 	DeckPause(usize),
+	DeckCuePress(usize),
+	/// End cue audition on any deck (mouse released, possibly outside the CUE control).
+	DeckCueReleaseAll,
 	DeckLoad(usize),
 	DeckLoadPicked(usize, Option<PathBuf>),
 	DeckProgress(usize, f32),
@@ -183,17 +189,7 @@ pub(super) enum Message {
 
 impl App {
 	pub(super) fn theme(&self) -> Theme {
-		Theme::custom(
-			"Enfuse Dark".to_string(),
-			iced::theme::Palette {
-				background: Color::from_rgb8(18, 18, 18),
-				text: Color::WHITE,
-				primary: Color::from_rgb8(100, 149, 237),
-				success: Color::from_rgb8(50, 205, 50),
-				warning: Color::from_rgb8(255, 165, 0),
-				danger: Color::from_rgb8(220, 20, 60),
-			},
-		)
+		Theme::custom("Iceberg".to_string(), theme::iced_palette())
 	}
 
 	// Deck 0 is the "A" side, Deck 1 is the "B" side of the crossfader.
@@ -261,6 +257,24 @@ impl App {
 			subs.push(library_scanner(roots.clone()));
 		}
 
+		let cue_held = self.audio_engine.decks.iter().any(|deck| {
+			deck.lock().unwrap().is_cue_auditioning()
+		});
+		if cue_held {
+			subs.push(iced::event::listen_with(|event, _status, _id| {
+				match event {
+					iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+						iced::mouse::Button::Left,
+					))
+					| iced::Event::Touch(iced::touch::Event::FingerLifted { .. })
+					| iced::Event::Touch(iced::touch::Event::FingerLost { .. }) => {
+						Some(Message::DeckCueReleaseAll)
+					}
+					_ => None,
+				}
+			}));
+		}
+
 		Subscription::batch(subs)
 	}
 
@@ -316,10 +330,21 @@ impl App {
 				self.apply_volumes();
 			}
 			Message::DeckPlay(id) => {
-				self.audio_engine.decks[id].lock().unwrap().play();
+				let mut deck = self.audio_engine.decks[id].lock().unwrap();
+				// PLAY during cue hold continues playback after CUE release.
+				deck.clear_cue_audition();
+				deck.play();
 			}
 			Message::DeckPause(id) => {
 				self.audio_engine.decks[id].lock().unwrap().pause();
+			}
+			Message::DeckCuePress(id) => {
+				self.audio_engine.decks[id].lock().unwrap().cue_press();
+			}
+			Message::DeckCueReleaseAll => {
+				for deck in &self.audio_engine.decks {
+					deck.lock().unwrap().cue_release();
+				}
 			}
 			Message::DeckLoad(id) => {
 				if self.decks[id].loading.is_some() {
@@ -711,11 +736,11 @@ impl App {
 
 		let vol_col = |id: usize, label: &'static str| {
 			column![
-				text(label).size(10).color(Color::from_rgb8(160, 160, 160)),
+				text(label).size(10).color(theme::COMMENT),
 				fader(id),
 				text(format!("{:.0}%", self.decks[id].volume * 100.0))
 					.size(11)
-					.color(Color::from_rgb8(140, 140, 140))
+					.color(theme::COMMENT)
 			]
 			.spacing(8)
 			.align_x(iced::Alignment::Center)
@@ -878,6 +903,24 @@ fn view_deck<'a>(id: usize, snap: &DeckSnap, state: &'a DeckState) -> Element<'a
 		button("PLAY").on_press(Message::DeckPlay(id)).style(deck_button_style)
 	};
 
+	// CDJ-style: press = set/audition or cue-return; release ends audition.
+	// Use mouse_area (not button) so press/release both fire.
+	let cue_btn = mouse_area(
+		container(text("CUE").size(16).color(theme::COMMENT))
+			.padding(iced::Padding::from([8, 12]))
+			.style(|_theme: &Theme| container::Style {
+				background: Some(iced::Background::Color(theme::BG_DARK.scale_alpha(0.4))),
+				border: iced::Border {
+					color: theme::COMMENT,
+					width: 1.0,
+					radius: 4.0.into(),
+				},
+				..container::Style::default()
+			}),
+	)
+	.on_press(Message::DeckCuePress(id))
+	.interaction(iced::mouse::Interaction::Pointer);
+
 	let speed_slider = slider::<f32, Message, Theme>(0.5..=1.5, snap.user_speed, move |v| Message::DeckSpeed(id, v))
 		.step(0.01)
 		.style(slider_style);
@@ -908,7 +951,7 @@ fn view_deck<'a>(id: usize, snap: &DeckSnap, state: &'a DeckState) -> Element<'a
 		);
 
 		column![
-			text(label).size(10).color(Color::from_rgb8(160, 160, 160)),
+			text(label).size(10).color(theme::COMMENT),
 			knob.map(move |v| ctor(id, v)),
 		]
 		.spacing(4)
@@ -938,15 +981,16 @@ fn view_deck<'a>(id: usize, snap: &DeckSnap, state: &'a DeckState) -> Element<'a
 
 	container(
 		column![
-			text(title).size(24).color(Color::from_rgb8(200, 200, 200)),
+			text(title).size(24).color(theme::FG),
 			row![
-				text(status_text).size(12).color(Color::from_rgb8(140, 140, 140)),
+				text(status_text).size(12).color(theme::COMMENT),
 				text("  ").size(12),
-				text(bpm_text).size(14).color(Color::from_rgb8(100, 149, 237)),
+				text(bpm_text).size(14).color(theme::BLUE),
 			]
 			.spacing(4),
 			load_content,
 			row![
+				cue_btn,
 				play_pause_btn,
 				button(if snap.metronome_enabled {
 					"METRO ON"
@@ -963,7 +1007,7 @@ fn view_deck<'a>(id: usize, snap: &DeckSnap, state: &'a DeckState) -> Element<'a
 			eq_row,
 			text(format!("Speed: {:.2}x", snap.user_speed))
 				.size(11)
-				.color(Color::from_rgb8(140, 140, 140)),
+				.color(theme::COMMENT),
 			speed_slider
 		]
 		.spacing(8)
@@ -977,14 +1021,14 @@ fn view_deck<'a>(id: usize, snap: &DeckSnap, state: &'a DeckState) -> Element<'a
 
 fn deck_button_style(_theme: &Theme, status: button::Status) -> button::Style {
 	let border_color = match status {
-		button::Status::Active => Color::from_rgb8(100, 100, 100),
-		button::Status::Hovered => Color::from_rgb8(180, 180, 180),
-		button::Status::Pressed => Color::from_rgb8(60, 60, 60),
-		button::Status::Disabled => Color::from_rgb8(50, 50, 50),
+		button::Status::Active => theme::COMMENT,
+		button::Status::Hovered => theme::FG,
+		button::Status::Pressed => theme::BORDER,
+		button::Status::Disabled => theme::BORDER_DIM,
 	};
 
 	button::Style {
-		background: Some(iced::Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.4))),
+		background: Some(iced::Background::Color(theme::BG_DARK.scale_alpha(0.4))),
 		text_color: border_color,
 		border: iced::Border {
 			color: border_color,
@@ -998,16 +1042,16 @@ fn deck_button_style(_theme: &Theme, status: button::Status) -> button::Style {
 
 fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
 	let handle_color = match status {
-		slider::Status::Active => Color::from_rgb8(200, 200, 200),
-		slider::Status::Hovered => Color::WHITE,
-		slider::Status::Dragged => Color::from_rgb8(100, 149, 237),
+		slider::Status::Active => theme::FG,
+		slider::Status::Hovered => theme::FG_BRIGHT,
+		slider::Status::Dragged => theme::BLUE,
 	};
 
 	slider::Style {
 		rail: slider::Rail {
 			backgrounds: (
-				iced::Background::Color(Color::from_rgb8(60, 60, 60)),
-				iced::Background::Color(Color::from_rgb8(30, 30, 30)),
+				iced::Background::Color(theme::BORDER),
+				iced::Background::Color(theme::BG_ALT),
 			),
 			border: iced::Border {
 				radius: 2.0.into(),
@@ -1021,7 +1065,7 @@ fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
 				border_radius: 2.0.into(),
 			},
 			background: iced::Background::Color(handle_color),
-			border_color: Color::from_rgb8(80, 80, 80),
+			border_color: theme::BORDER,
 			border_width: 1.0,
 		},
 	}
@@ -1029,21 +1073,21 @@ fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
 
 fn fader_style(_theme: &Theme, status: slider::Status) -> slider::Style {
 	let (handle_color, border_color) = match status {
-		slider::Status::Active => (Color::from_rgb8(220, 220, 220), Color::from_rgb8(70, 70, 70)),
-		slider::Status::Hovered => (Color::WHITE, Color::from_rgb8(100, 149, 237)),
-		slider::Status::Dragged => (Color::from_rgb8(100, 149, 237), Color::from_rgb8(150, 190, 255)),
+		slider::Status::Active => (theme::FG_BRIGHT, theme::BORDER),
+		slider::Status::Hovered => (theme::FG_BRIGHT, theme::BLUE),
+		slider::Status::Dragged => (theme::BLUE, theme::CYAN),
 	};
 
 	slider::Style {
 		rail: slider::Rail {
 			backgrounds: (
-				iced::Background::Color(Color::from_rgb8(100, 149, 237)),
-				iced::Background::Color(Color::from_rgb8(28, 28, 28)),
+				iced::Background::Color(theme::BLUE),
+				iced::Background::Color(theme::BG_ALT),
 			),
 			border: iced::Border {
 				radius: 3.0.into(),
 				width: 1.0,
-				color: Color::from_rgb8(50, 50, 50),
+				color: theme::BORDER_DIM,
 			},
 			width: 6.0,
 		},
@@ -1061,9 +1105,9 @@ fn fader_style(_theme: &Theme, status: slider::Status) -> slider::Style {
 
 fn fader_track_style(_theme: &Theme) -> container::Style {
 	container::Style {
-		background: Some(iced::Background::Color(Color::from_rgb8(10, 10, 10))),
+		background: Some(iced::Background::Color(theme::BG_DARK)),
 		border: iced::Border {
-			color: Color::from_rgb8(45, 45, 45),
+			color: theme::BORDER_DIM,
 			width: 1.0,
 			radius: 6.0.into(),
 		},
